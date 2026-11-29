@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import json
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 import re
 import socket
@@ -109,6 +109,8 @@ class ProxyWindow:
         self.root = root
         self.config_service = AppConfigService()
         loaded_config = self.config_service.load()
+        self._startup_auto_start_codex = loaded_config is not None and loaded_config.auto_start_codex
+        self.auto_start_codex_var = tk.BooleanVar(value=self._startup_auto_start_codex)
         auto_retry_enabled = loaded_config.auto_retry if loaded_config is not None else False
         self.codex_retry_service = CodexRetryService(port=remote_port, enabled=auto_retry_enabled)
         self._app_server_mqtt = AppServerMqttService()
@@ -161,6 +163,8 @@ class ProxyWindow:
         self._launch_buttons: dict[str, ttk.Button] = {}
         self._install_tree_wrap: ttk.Frame | None = None
         self._refresh_launch_buttons_after_id: str | None = None
+        self._install_refresh_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="install-refresh")
+        self._pending_install_refreshes = 0
         self._auth_rows_by_item: dict[str, AuthFileRow | RelayConfig] = {}
         self._tooltip: tk.Toplevel | None = None
         self._tooltip_label: ttk.Label | None = None
@@ -426,9 +430,14 @@ class ProxyWindow:
 
         install_actions = ttk.Frame(table_frame)
         install_actions.pack(fill="x")
-        ttk.Button(install_actions, text="刷新", command=self.refresh_all).pack(side="right")
+        self._install_refresh_button = ttk.Button(install_actions, text="刷新", command=self.refresh_all)
+        self._install_refresh_button.pack(side="right")
         ttk.Button(install_actions, text="结束进程", command=self.kill_codex_processes).pack(side="right", padx=(0, 8))
         ttk.Button(install_actions, text="远程服务", command=self._open_app_server_mqtt).pack(side="right", padx=(0, 8))
+        ttk.Checkbutton(
+            install_actions, text="自动启动 Codex", variable=self.auto_start_codex_var,
+            command=self._persist_config,
+        ).pack(side="right", padx=(0, 8))
 
         tree_wrap = ttk.Frame(table_frame)
         tree_wrap.pack(fill="x", pady=(6, 0))
@@ -739,12 +748,16 @@ class ProxyWindow:
         self._persist_config()
 
     def _auto_start(self) -> None:
-        print("启动中...")
-        self._set_busy(True)
-        Thread(target=self._auto_start_worker, daemon=True).start()
+        on_ready = self._auto_launch_codex if self._startup_auto_start_codex else None
+        self._startup_auto_start_codex = False
+        self.start_server(on_ready=on_ready)
 
-    def _auto_start_worker(self) -> None:
-        self._post_ui(self.start_server)
+    def _auto_launch_codex(self) -> None:
+        self.refresh_all(on_success=self._launch_first_refreshed_install)
+
+    def _launch_first_refreshed_install(self, rows: list[CodexInstallRow]) -> None:
+        if rows:
+            self._launch_codex(rows[0], automatic=True)
 
     def _auto_start_with_certificate_check(self) -> None:
         Thread(target=self._auto_start_with_certificate_check_worker, daemon=True).start()
@@ -1210,6 +1223,7 @@ class ProxyWindow:
                 use_upstream_proxy=self.use_upstream_proxy_var.get(),
                 auto_load=self.auto_load_var.get(),
                 auto_retry=self.auto_retry_var.get(),
+                auto_start_codex=self.auto_start_codex_var.get(),
                 quota_warmup=self.quota_warmup_var.get(),
                 quota_warmup_model=self.quota_warmup_model_var.get().strip() or DEFAULT_WARMUP_MODEL,
                 auto_reset_credit=self.auto_reset_credit_var.get(),
@@ -2184,7 +2198,7 @@ class ProxyWindow:
             return
         self.start_server()
 
-    def start_server(self) -> None:
+    def start_server(self, *, on_ready: Callable[[], None] | None = None) -> None:
         print("启动中...")
         self._service_status_var.set("正在启动代理服务…")
         if not self._refresh_config():
@@ -2195,22 +2209,22 @@ class ProxyWindow:
             print(f"代理正在运行: {self.service.config.host}:{self.service.config.port}")
             self._update_toggle_button()
             self._set_busy(False)
-            self._post_ui(self.refresh_installs)
+            (on_ready or self.refresh_installs)()
             return
         self._set_busy(True)
-        Thread(target=self._start_server_worker, daemon=True).start()
+        Thread(target=self._start_server_worker, args=(on_ready,), daemon=True).start()
 
-    def _start_server_worker(self) -> None:
+    def _start_server_worker(self, on_ready: Callable[[], None] | None = None) -> None:
         try:
             os.environ["AUTOLOAD_CONTROL_PORT"] = str(self._auto_load_control_port)
             ok, message = self.service.run()
         except Exception as exc:
-            self._post_ui(lambda: self._start_failed(str(exc)))
+            self._post_ui(lambda error=str(exc): self._start_failed(error))
             return
         if not ok:
             self._post_ui(lambda: self._start_failed(message))
             return
-        self._post_ui(self._start_succeeded)
+        self._post_ui(lambda: self._start_succeeded(on_ready))
 
     def _start_failed(self, message: str) -> None:
         print("代理未启动")
@@ -2219,7 +2233,7 @@ class ProxyWindow:
         self._set_busy(False)
         messagebox.showerror("启动失败", message)
 
-    def _start_succeeded(self) -> None:
+    def _start_succeeded(self, on_ready: Callable[[], None] | None = None) -> None:
         print(f"代理已启动: {self.service.config.host}:{self.service.config.port}")
         if not self._is_relay_active():
             proxy_url = f"http://127.0.0.1:{self.service.config.port}"
@@ -2235,7 +2249,7 @@ class ProxyWindow:
             self._port_entry.config(state=tk.DISABLED)
         if self._upstream_entry is not None:
             self._upstream_entry.config(state=tk.NORMAL)
-        self.refresh_installs()
+        (on_ready or self.refresh_installs)()
 
     def stop_server(self) -> None:
         self._stop_timezone_proxies()
@@ -2597,10 +2611,19 @@ del "%~f0" >nul 2>nul
         if self._check_update_button is not None:
             self._check_update_button.config(text="↻", state=tk.NORMAL)
 
-    def refresh_all(self) -> None:
-        install_count = self.refresh_installs(update_status=False)
-        auth_count = self.refresh_auth_files(update_status=False)
-        print(f"已刷新 {install_count} 项 / {auth_count} 个文件")
+    def refresh_all(self, *, on_success: Callable[[list[CodexInstallRow]], None] | None = None) -> None:
+        def finish(rows: list[CodexInstallRow]) -> None:
+            try:
+                auth_count = self.refresh_auth_files(update_status=False)
+            except Exception as exc:
+                self._service_status_var.set(f"刷新授权列表失败：{exc}")
+                print(f"[ProxyWindow] 刷新授权列表失败：{exc}", flush=True)
+                return
+            print(f"已刷新 {len(rows)} 项 / {auth_count} 个文件")
+            if on_success is not None:
+                on_success(rows)
+
+        self.refresh_installs(update_status=False, on_success=finish)
 
     def update_auth(self) -> None:
         if not self._refresh_config():
@@ -3492,12 +3515,36 @@ del "%~f0" >nul 2>nul
                 failed_messages.append(f"PID {process_id}: {output or '结束失败'}")
         return failed_messages
 
-    def refresh_installs(self, update_status: bool = True) -> int:
+    def refresh_installs(self, update_status: bool = True, *,
+                         on_success: Callable[[list[CodexInstallRow]], None] | None = None) -> None:
+        self._pending_install_refreshes += 1
+        self._install_refresh_button.config(state=tk.DISABLED)
+        future = self._install_refresh_executor.submit(self._scan_codex_installs)
+        future.add_done_callback(
+            lambda result: self._post_ui(lambda: self._finish_install_refresh(result, update_status, on_success))
+        )
+
+    def _finish_install_refresh(self, result: Future[list[CodexInstallRow]], update_status: bool,
+                                on_success: Callable[[list[CodexInstallRow]], None] | None) -> None:
+        try:
+            rows = result.result()
+            self._apply_install_rows(rows, update_status)
+        except Exception as exc:
+            self._service_status_var.set(f"刷新安装项失败：{exc}")
+            print(f"[ProxyWindow] 刷新安装项失败：{exc}", flush=True)
+            return
+        finally:
+            self._pending_install_refreshes -= 1
+            if not self._pending_install_refreshes:
+                self._install_refresh_button.config(state=tk.NORMAL)
+        if on_success is not None:
+            on_success(rows)
+
+    def _apply_install_rows(self, rows: list[CodexInstallRow], update_status: bool) -> None:
         self._destroy_launch_buttons()
         for item in self.tree.get_children():
             self.tree.delete(item)
         self._rows_by_item.clear()
-        rows = self._scan_codex_installs()
         if not rows:
             self._service_status_var.set("未检测到 Codex 安装，请先安装 Codex 后点击“刷新”")
         for row in rows:
@@ -3508,7 +3555,6 @@ del "%~f0" >nul 2>nul
         if update_status and signature != self._last_install_rows_signature:
             print(f"已刷新 {len(rows)} 项")
         self._last_install_rows_signature = signature
-        return len(rows)
 
     def refresh_auth_files(self, update_status: bool = True) -> int:
         selected_row = self._get_selected_auth_row()
@@ -4618,16 +4664,24 @@ del "%~f0" >nul 2>nul
                 height=button_height,
             )
 
-    def _launch_codex(self, row: CodexInstallRow) -> None:
+    def _launch_codex(self, row: CodexInstallRow, *, automatic: bool = False) -> None:
         if self._timezone_launch_busy:
             return
-        if not self._confirm_codex_relaunch():
+        if automatic and not (self.service.process and self.service.process.poll() is None):
+            self._service_status_var.set("代理未运行，已取消自动启动 Codex")
+            return
+        if automatic and not Path(row.path).exists():
+            self._service_status_var.set(f"自动启动失败：找不到文件 {row.path}")
             return
         if not self.timezone_override_var.get() and not self.language_override_var.get():
             if self._timezone_proxies:
                 messagebox.showwarning("需要重新启动", "请完全退出已启用覆盖的实例并停止服务器，再启动新的实例。")
                 return
-            self._launch_codex_process(row)
+            if self._confirm_codex_relaunch(automatic=automatic):
+                try:
+                    self._launch_codex_process(row)
+                except OSError as exc:
+                    messagebox.showerror("启动失败", str(exc))
             return
         try:
             timezone_name = validate_timezone(self.timezone_name_var.get()) if self.timezone_override_var.get() else None
@@ -4644,6 +4698,8 @@ del "%~f0" >nul 2>nul
             return
         if not self.service.process or self.service.process.poll() is not None:
             messagebox.showwarning("代理未启动", "请先启动代理服务器。")
+            return
+        if not self._confirm_codex_relaunch(automatic=automatic):
             return
         # Electron may activate an existing instance instead of inheriting new launch settings.
         for process in psutil.process_iter(["name", "cmdline"]):
@@ -4691,19 +4747,35 @@ del "%~f0" >nul 2>nul
 
         Thread(target=worker, daemon=True).start()
 
-    def _confirm_codex_relaunch(self) -> bool:
+    def _confirm_codex_relaunch(self, *, automatic: bool = False) -> bool:
         """启动安装项前处理已存在的 Codex/ChatGPT 进程。"""
         process_rows = self._list_codex_process_rows()
         if not process_rows:
             return True
-        if not messagebox.askyesno(
+        if not automatic and not messagebox.askyesno(
             "Codex 已在运行",
             "检测到 Codex/ChatGPT 已在运行，是否结束现有进程并重新启动？",
         ):
             return False
         process_ids = [row.pid for row in process_rows]
         item_depths = {str(row.pid): 0 for row in process_rows}
-        errors = self._kill_process_ids(process_ids, item_depths)
+        try:
+            processes = []
+            if automatic:
+                pending_rows = list(process_rows)
+                while pending_rows:
+                    process_row = pending_rows.pop()
+                    pending_rows.extend(process_row.children)
+                    try:
+                        processes.append(psutil.Process(process_row.pid))
+                    except psutil.NoSuchProcess:
+                        continue
+            errors = self._kill_process_ids(process_ids, item_depths)
+            if automatic and not errors:
+                _, alive = psutil.wait_procs(processes, timeout=5)
+                errors = [f"PID {process.pid}: 进程结束超时" for process in alive]
+        except (OSError, psutil.Error) as exc:
+            errors = [str(exc)]
         if errors:
             messagebox.showerror("结束进程失败", "\n".join(errors))
             return False
@@ -5064,6 +5136,7 @@ del "%~f0" >nul 2>nul
         self.auth_usage_service.stop()
         self.auth_sync_service.stop()
         self.auth_login_service.cancel_login()
+        self._install_refresh_executor.shutdown(wait=False, cancel_futures=True)
         self._low_price_seller_info_executor.shutdown(wait=False, cancel_futures=True)
         self._stop_timezone_proxies()
         self.service.stop()

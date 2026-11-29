@@ -29,6 +29,7 @@ class AppConfig:
     timezone_name: str = "Asia/Tokyo"
     language_override: bool = True
     language_name: str = "ja-JP"
+    auto_start_codex: bool = False
 
 
 class AppConfigService:
@@ -72,6 +73,7 @@ class AppConfigService:
             use_upstream_proxy=use_upstream_proxy,
             auto_load=auto_load,
             auto_retry=bool(data.get("auto_retry", False)),
+            auto_start_codex=data.get("auto_start_codex") is True,
             quota_warmup=quota_warmup,
             quota_warmup_model=str(data.get("quota_warmup_model") or "gpt-6-luna").strip() or "gpt-6-luna",
             auto_reset_credit=bool(data.get("auto_reset_credit", False)),
@@ -96,6 +98,7 @@ class AppConfigService:
             "use_upstream_proxy": config.use_upstream_proxy,
             "auto_load": config.auto_load,
             "auto_retry": config.auto_retry,
+            "auto_start_codex": config.auto_start_codex,
             "quota_warmup": config.quota_warmup,
             "quota_warmup_model": config.quota_warmup_model,
             "auto_reset_credit": config.auto_reset_credit,
