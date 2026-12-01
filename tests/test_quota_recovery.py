@@ -9,7 +9,7 @@ import unittest
 from collections import Counter, OrderedDict, deque
 from concurrent.futures import Future
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from tkinter import ttk
 from uuid import uuid4
 
@@ -195,14 +195,48 @@ class ProxyRateLimitAcceptance(unittest.TestCase):
             addon.websocket_message(flow)
 
         error = {"type": "error", "error": {"code": "usage_limit_reached"}}
-        receive({"type": "response.create", "client_metadata": {
-            "x-codex-turn-metadata": json.dumps({"thread_id": thread_id, "turn_id": turn_id}),
-        }}, True)
+        with patch("app.services.proxy_logger_addon.json.loads", wraps=json.loads) as parse:
+            receive({"type": "response.create", "client_metadata": {
+                "x-codex-turn-metadata": json.dumps({"thread_id": thread_id, "turn_id": turn_id}),
+            }}, True)
+            parse.assert_not_called()
         receive(error, False)
         addon._report_control_event.assert_called_once_with(f"RATE_LIMIT token-a {thread_id} {turn_id}")
         receive({"type": "response.create"}, True)
         receive(error, False)
         addon._report_control_event.assert_called_with("RATE_LIMIT token-a")
+
+
+class UiQueueAcceptance(unittest.TestCase):
+    def test_yields_when_callbacks_keep_arriving(self):
+        window = ProxyWindow.__new__(ProxyWindow)
+        window.root = Mock()
+        window._closing = False
+        window._ui_queue = queue.Queue()
+        last_callback = Mock()
+        window._post_ui(lambda: window._post_ui(last_callback))
+
+        with patch("app.ui.proxy_window.time.monotonic", side_effect=[0, 0.020]):
+            window._drain_ui_queue()
+
+        last_callback.assert_not_called()
+        window.root.after.assert_called_once_with(1, window._drain_ui_queue)
+        window._drain_ui_queue()
+        last_callback.assert_called_once()
+
+    def test_leaves_queued_callbacks_when_one_closes_the_window(self):
+        window = ProxyWindow.__new__(ProxyWindow)
+        window.root = Mock()
+        window._closing = False
+        window._ui_queue = queue.Queue()
+        queued = Mock()
+        window._post_ui(lambda: setattr(window, "_closing", True))
+        window._post_ui(queued)
+
+        window._drain_ui_queue()
+
+        queued.assert_not_called()
+        window.root.after.assert_not_called()
 
 
 class CorrectTrafficUiAcceptance(unittest.TestCase):

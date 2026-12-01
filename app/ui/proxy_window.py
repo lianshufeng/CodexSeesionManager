@@ -699,18 +699,23 @@ class ProxyWindow:
     def _drain_ui_queue(self) -> None:
         if self._closing:
             return
+        deadline = time.monotonic() + 0.010
+        delay = 50
         try:
-            while True:
+            while not self._closing:
                 callback = self._ui_queue.get_nowait()
                 try:
                     callback()
                 except Exception as exc:
                     print(f"[ProxyWindow] UI 回调异常: {exc}", flush=True)
+                if time.monotonic() >= deadline:
+                    delay = 1
+                    break
         except Empty:
             pass
         try:
             if not self._closing:
-                self.root.after(50, self._drain_ui_queue)
+                self.root.after(delay, self._drain_ui_queue)
         except tk.TclError:
             pass
 

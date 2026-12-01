@@ -642,15 +642,6 @@ class ProxyLoggerAddon:
             if message.from_client:
                 flow.metadata["rate_limit_ws_sequence"] = flow.metadata.get("rate_limit_ws_sequence", 0) + 1
                 flow.metadata.pop("rate_limit_ws_response_id", None)
-                try:
-                    request = json.loads(message.content)
-                except (ValueError, UnicodeError):
-                    request = None
-                if isinstance(request, dict) and request.get("type") == "response.create":
-                    client_metadata = request.get("client_metadata")
-                    flow.metadata["rate_limit_ws_turn"] = self._codex_turn_ids(
-                        client_metadata.get(_CODEX_TURN_METADATA_HEADER) if isinstance(client_metadata, dict) else None
-                    )
             if not message.from_client:
                 try:
                     payload = json.loads(message.content)
@@ -701,6 +692,20 @@ class ProxyLoggerAddon:
         except (ValueError, TypeError, KeyError, AttributeError):
             return ()
 
+    def _websocket_turn_ids(self, flow):
+        # 只有识别到限流时才解析客户端请求，避免在代理事件循环里重复解析正常请求。
+        content = next((message.content for message in reversed(flow.websocket.messages) if message.from_client), None)
+        if content is None:
+            return ()
+        try:
+            request = json.loads(content)
+        except (ValueError, UnicodeError):
+            return ()
+        if not isinstance(request, dict) or request.get("type") != "response.create":
+            return ()
+        metadata = request.get("client_metadata")
+        return self._codex_turn_ids(metadata.get(_CODEX_TURN_METADATA_HEADER)) if isinstance(metadata, dict) else ()
+
     def _report_rate_limit(self, flow, request_id):
         token = flow.metadata.get("rate_limit_usage_token", "")
         if not token:
@@ -715,7 +720,7 @@ class ProxyLoggerAddon:
             if request_id == "http":
                 turn_ids = self._codex_turn_ids(flow.request.headers.get(_CODEX_TURN_METADATA_HEADER))
             else:
-                turn_ids = flow.metadata.get("rate_limit_ws_turn", ())
+                turn_ids = self._websocket_turn_ids(flow)
         self._report_control_event(" ".join((ProxyControlMessage.RATE_LIMIT, token, *turn_ids)))
 
     def websocket_start(self, flow: http.HTTPFlow) -> None:
