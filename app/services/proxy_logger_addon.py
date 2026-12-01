@@ -9,6 +9,7 @@ import sys
 import time
 from pathlib import Path
 from threading import Event, Lock, Thread
+from uuid import UUID
 
 from mitmproxy import http
 try:
@@ -31,6 +32,7 @@ _RESELECT_EVENT = ProxyControlMessage.RESELECT
 _IDLE_TIMEOUT_EVENT = ProxyControlMessage.IDLE_TIMEOUT
 _MIB_TCP_STATE_DELETE_TCB = 12
 _CODEX_RESPONSES_LITE_HEADER = "x-openai-internal-codex-responses-lite"
+_CODEX_TURN_METADATA_HEADER = "x-codex-turn-metadata"
 _SELECTED_AUTH_METADATA_KEY = "codex_session_selected_auth_token"
 
 
@@ -640,6 +642,15 @@ class ProxyLoggerAddon:
             if message.from_client:
                 flow.metadata["rate_limit_ws_sequence"] = flow.metadata.get("rate_limit_ws_sequence", 0) + 1
                 flow.metadata.pop("rate_limit_ws_response_id", None)
+                try:
+                    request = json.loads(message.content)
+                except (ValueError, UnicodeError):
+                    request = None
+                if isinstance(request, dict) and request.get("type") == "response.create":
+                    client_metadata = request.get("client_metadata")
+                    flow.metadata["rate_limit_ws_turn"] = self._codex_turn_ids(
+                        client_metadata.get(_CODEX_TURN_METADATA_HEADER) if isinstance(client_metadata, dict) else None
+                    )
             if not message.from_client:
                 try:
                     payload = json.loads(message.content)
@@ -680,6 +691,16 @@ class ProxyLoggerAddon:
                 code = error.get("code", "") if isinstance(error, dict) else payload.get("code", "")
                 _log(f"未匹配限流错误: type={str(payload.get('type', ''))[:80]} code={str(code)[:80]} fields={','.join(str(k)[:40] for k in payload)[:200]}")
 
+    @staticmethod
+    def _codex_turn_ids(raw_metadata):
+        if not isinstance(raw_metadata, str):
+            return ()
+        try:
+            metadata = json.loads(raw_metadata)
+            return tuple(str(UUID(metadata[key])) for key in ("thread_id", "turn_id"))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return ()
+
     def _report_rate_limit(self, flow, request_id):
         token = flow.metadata.get("rate_limit_usage_token", "")
         if not token:
@@ -689,7 +710,13 @@ class ProxyLoggerAddon:
             if request_id in seen:
                 return
             seen.add(request_id)
-        self._report_control_event(f"{ProxyControlMessage.RATE_LIMIT} {token}")
+        turn_ids = ()
+        if self._should_use_selected_auth(flow):
+            if request_id == "http":
+                turn_ids = self._codex_turn_ids(flow.request.headers.get(_CODEX_TURN_METADATA_HEADER))
+            else:
+                turn_ids = flow.metadata.get("rate_limit_ws_turn", ())
+        self._report_control_event(" ".join((ProxyControlMessage.RATE_LIMIT, token, *turn_ids)))
 
     def websocket_start(self, flow: http.HTTPFlow) -> None:
         self._mark_activity()

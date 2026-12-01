@@ -6,17 +6,19 @@ import threading
 import time
 import tkinter as tk
 import unittest
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock
 from tkinter import ttk
+from uuid import uuid4
 
 from app.models import CREDENTIAL_TYPE_CODEX_AUTH
 from app.services.auth_cooldown_service import AuthCooldownService
 from app.services.auth_sync_service import AuthFileRow
 from app.services.auth_usage_service import AuthUsageService
 from app.services.app_server_mqtt_service import AppServerMqttService
+from app.services.proxy_logger_addon import ProxyLoggerAddon
 from app.services.quota_recovery_service import QuotaRecoveryService
 from app.ui.proxy_window import ProxyWindow
 from app.utils.chatgpt_usage_fetcher import UsageFetchResult
@@ -62,6 +64,42 @@ class QuotaRecoveryAcceptance(unittest.TestCase):
         self.service.observe(failed_turn(turn_id="turn-2"))
         self.service.correction_finished()
         self.send.assert_called_once_with("thread-1")
+
+    def test_rate_limit_recovers_once_when_notification_is_missing(self):
+        callbacks = deque()
+        pending_reply, failed_reply = Future(), Future()
+        pending_reply.set_result({"result": {"data": [{"id": "turn-1", "status": "inProgress"}]}})
+        failed_reply.set_result({"result": {"data": [failed_turn()["params"]["turn"]]}})
+        request = Mock(side_effect=[pending_reply, failed_reply])
+        for _ in range(2):
+            self.service.check_rate_limit("thread-1", "turn-1", request, lambda _, run: callbacks.append(run), callbacks.append)
+        while callbacks:
+            callbacks.popleft()()
+        self.assertEqual(request.call_count, 2)
+        request.assert_called_with("thread/turns/list", {"threadId": "thread-1", "limit": 1, "itemsView": "notLoaded"})
+        self.service.observe(failed_turn())
+        self.correct.assert_called_once()
+        self.send.assert_not_called()
+        self.service.correction_finished()
+        self.send.assert_called_once_with("thread-1")
+
+    def test_rate_limit_does_not_resume_unrelated_or_unconfirmed_turn(self):
+        for turn_id, code in (("another-turn", "usageLimitExceeded"), ("turn-1", "rateLimitExceeded"), ("turn-1", None)):
+            with self.subTest(turn_id=turn_id, code=code):
+                reply = Future()
+                reply.set_result({"result": {"data": [failed_turn(turn_id=turn_id, code=code)["params"]["turn"]]}})
+                self.service.check_rate_limit("thread-1", "turn-1", Mock(return_value=reply), lambda _, run: run(), lambda run: run())
+                self.correct.assert_not_called()
+                self.service.correction_finished()
+                self.send.assert_not_called()
+
+    def test_manual_input_cancels_inflight_rate_limit_check(self):
+        reply = Future()
+        request = Mock(return_value=reply)
+        self.service.check_rate_limit("thread-1", "turn-1", request, lambda _, run: run(), lambda run: run())
+        self.service.observe({"method": "turn/start", "params": {"threadId": "thread-1"}}, "input")
+        reply.set_result({"result": {"data": [failed_turn()["params"]["turn"]]}})
+        self.correct.assert_not_called()
 
 
 class AppServerBridgeAcceptance(unittest.IsolatedAsyncioTestCase):
@@ -139,6 +177,33 @@ class AppServerBridgeAcceptance(unittest.IsolatedAsyncioTestCase):
         future = self.service.request("thread/read", {"threadId": "thread-1"})
         result = await asyncio.wait_for(asyncio.wrap_future(future), 2)
         self.assertTrue(result["deliveryUnknown"])
+
+class ProxyRateLimitAcceptance(unittest.TestCase):
+    def test_websocket_uses_each_request_metadata_without_reusing_old_turn(self):
+        addon = ProxyLoggerAddon.__new__(ProxyLoggerAddon)
+        addon._rate_limit_lock = threading.Lock()
+        addon._mark_activity = addon._track_flow = Mock()
+        addon._get_selected_auth = Mock(return_value=("", "", ""))
+        addon._token_speed = Mock()
+        addon._report_control_event = Mock()
+        thread_id, turn_id = str(uuid4()), str(uuid4())
+        flow = SimpleNamespace(id="ws", request=SimpleNamespace(path="/backend-api/codex/responses"),
+                               websocket=SimpleNamespace(messages=[]), metadata={"rate_limit_usage_token": "token-a"})
+
+        def receive(payload, from_client):
+            flow.websocket.messages.append(SimpleNamespace(from_client=from_client, content=json.dumps(payload).encode()))
+            addon.websocket_message(flow)
+
+        error = {"type": "error", "error": {"code": "usage_limit_reached"}}
+        receive({"type": "response.create", "client_metadata": {
+            "x-codex-turn-metadata": json.dumps({"thread_id": thread_id, "turn_id": turn_id}),
+        }}, True)
+        receive(error, False)
+        addon._report_control_event.assert_called_once_with(f"RATE_LIMIT token-a {thread_id} {turn_id}")
+        receive({"type": "response.create"}, True)
+        receive(error, False)
+        addon._report_control_event.assert_called_with("RATE_LIMIT token-a")
+
 
 class CorrectTrafficUiAcceptance(unittest.TestCase):
     def setUp(self):
@@ -223,6 +288,38 @@ class CorrectTrafficUiAcceptance(unittest.TestCase):
         self.window.root.after_cancel(self.window._correct_traffic_after_id)
         self.window._update_correct_traffic_countdown(0)
         self.send.assert_not_called()
+
+    def test_http_429_fallback_switches_account_and_resumes_through_ui(self):
+        thread_id, turn_id = str(uuid4()), str(uuid4())
+        window = self.window
+        reply = Future()
+        reply.set_result({"result": {"data": [failed_turn(thread_id, turn_id)["params"]["turn"]]}})
+        window._app_server_mqtt = SimpleNamespace(request=Mock(return_value=reply))
+        addon = ProxyLoggerAddon.__new__(ProxyLoggerAddon)
+        addon._rate_limit_flows = {}
+        addon._rate_limit_lock = threading.Lock()
+        addon._report_control_event = Mock(
+            side_effect=lambda message: window._on_auth_rate_limit(*message.split()[1:]),
+        )
+        flow = SimpleNamespace(
+            id="test-flow",
+            metadata={"rate_limit_usage_token": "token-a"},
+            request=SimpleNamespace(path="/backend-api/codex/responses", headers={
+                "x-codex-turn-metadata": json.dumps({"thread_id": thread_id, "turn_id": turn_id}),
+            }),
+            response=SimpleNamespace(status_code=429, headers={}, stream=False),
+        )
+        addon.responseheaders(flow)
+        self.assertEqual(window._auto_load_target_access_token, "token-b")
+        self.assertGreater(window._auth_cooldown.remaining("account-a"), 0)
+        window.root.after(1500, window.root.quit)
+        window.root.mainloop()
+        self.wait_refresh()
+        self.assertTrue(window._manual_proxy_kill_pending)
+        self.send.assert_not_called()
+        window.root.after_cancel(window._correct_traffic_after_id)
+        window._update_correct_traffic_countdown(0)
+        self.send.assert_called_once_with(thread_id)
 
     def test_resume_submits_empty_input_without_a_user_message(self):
         reply = Future()

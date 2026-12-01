@@ -2086,8 +2086,9 @@ class ProxyWindow:
                             )
                         continue
                     if payload.startswith(ProxyControlMessage.RATE_LIMIT + " "):
-                        token = payload.removeprefix(ProxyControlMessage.RATE_LIMIT + " ").strip()
-                        self._post_ui(lambda value=token: self._on_auth_rate_limit(value))
+                        parts = payload.split()
+                        if len(parts) in (2, 4):
+                            self._post_ui(lambda values=parts[1:]: self._on_auth_rate_limit(*values))
                         continue
                     if payload.startswith(ProxyControlMessage.KILL_RESULT + " "):
                         parts = payload.split()
@@ -4111,7 +4112,7 @@ del "%~f0" >nul 2>nul
         seconds = self._auth_cooldown.remaining(self._auth_cooldown.key(row))
         return f"{seconds}秒" if seconds else ""
 
-    def _on_auth_rate_limit(self, access_token):
+    def _on_auth_rate_limit(self, access_token, thread_id="", turn_id=""):
         rows = self.auth_sync_service.list_auth_rows()
         row = next((row for row in rows if row.access_token == access_token), None)
         if row is None:
@@ -4120,6 +4121,10 @@ del "%~f0" >nul 2>nul
         print(f"[AutoLoad] 账号限流: account_id={row.account_id} 冷却={seconds}秒", flush=True)
         self._recompute_auto_load_target()
         self.refresh_auth_files(update_status=False)
+        if thread_id and turn_id:
+            self.quota_recovery_service.check_rate_limit(
+                thread_id, turn_id, self._app_server_mqtt.request, self.root.after, self._post_ui,
+            )
 
     def _refresh_reset_credit_menu(self) -> None:
         if self._auth_menu is None:
