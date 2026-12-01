@@ -189,7 +189,10 @@ class ProxyService:
         return Path(__file__).with_name("proxy_logger_addon.py")
 
     def _process_environment(self) -> dict[str, str]:
-        return os.environ.copy()
+        env = os.environ.copy()
+        if not getattr(sys, "frozen", False):
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(self._app_root()), env.get("PYTHONPATH"))))
+        return env
 
     def _extra_arguments(self) -> list[str]:
         return []

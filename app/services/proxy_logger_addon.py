@@ -7,6 +7,7 @@ import os
 import socket
 import sys
 import time
+from collections import deque
 from pathlib import Path
 from threading import Event, Lock, Thread
 from uuid import UUID
@@ -21,11 +22,13 @@ except ModuleNotFoundError as exc:
 try:
     from app.services.response_token_speed_service import ResponseTokenSpeedService
     from app.services.rate_limit_detector import is_rate_limit
+    from app.services.response_activity_tracker import RESPONSE_TERMINAL_EVENTS
 except ModuleNotFoundError as exc:
     if exc.name != "app":
         raise
     from response_token_speed_service import ResponseTokenSpeedService
     from rate_limit_detector import is_rate_limit
+    from response_activity_tracker import RESPONSE_TERMINAL_EVENTS
 
 
 _RESELECT_EVENT = ProxyControlMessage.RESELECT
@@ -469,7 +472,7 @@ class ProxyLoggerAddon:
             return
         self._remember_rate_limit_flow("http:" + flow.id, flow)
         if resp.status_code == 429:
-            self._report_rate_limit(flow, "http")
+            self._report_rate_limit_result(flow, "http", limited=True)
         content_type = resp.headers.get("content-type", "").lower()
         if "text/event-stream" not in content_type and not resp.stream and not (resp.status_code == 200 and self._should_use_selected_auth(flow)):
             return
@@ -485,8 +488,6 @@ class ProxyLoggerAddon:
                 self._mark_activity()
                 self._download_bytes += len(chunk)
                 self._token_speed.observe(speed_key, chunk, encoding)
-            else:
-                self._token_speed.end(speed_key)
             return previous_stream(chunk) if callable(previous_stream) else chunk
 
         resp.stream = observe
@@ -613,7 +614,8 @@ class ProxyLoggerAddon:
         resp = flow.response
         if resp is None:
             return
-        if not flow.metadata.get("token_speed_stream") and resp.status_code >= 400:
+        streamed = flow.metadata.get("token_speed_stream")
+        if not streamed and (resp.status_code >= 400 or "json" in resp.headers.get("content-type", "").lower()):
             try:
                 payload = json.loads(resp.get_text(strict=False) or "")
             except (ValueError, UnicodeError):
@@ -624,9 +626,15 @@ class ProxyLoggerAddon:
             if self._is_workspace_settings(flow):
                 path = "/accounts/{id}/settings"
             _log(f"账号初始化请求: {flow.request.method} {path} -> {resp.status_code}")
-        if not flow.metadata.get("token_speed_stream") and resp.status_code != 101:
+        if streamed:
+            self._token_speed.end(
+                flow.metadata["token_speed_key"],
+                on_complete=lambda: self._report_rate_limit_result(flow, "http", limited=False),
+            )
+        elif resp.status_code != 101:
+            self._report_rate_limit_result(flow, "http", limited=resp.status_code == 429)
             self._token_speed.observe("http:" + flow.id, resp.raw_content or b"", resp.headers.get("content-encoding", "").strip().lower())
-        self._token_speed.end(flow.metadata.get("token_speed_key", "http:" + flow.id))
+            self._token_speed.end("http:" + flow.id)
         self._protect_selected_auth_unauthorized_response(flow)
         self._download_bytes += self._estimate_http_bytes(resp.headers, resp.raw_content)
         self._report_traffic()
@@ -653,7 +661,12 @@ class ProxyLoggerAddon:
                 if response_id:
                     flow.metadata["rate_limit_ws_response_id"] = str(response_id)
                 response_id = response_id or flow.metadata.get("rate_limit_ws_response_id")
-                self._inspect_error_payload(flow, payload, str(response_id or flow.metadata.get("rate_limit_ws_sequence", 0)))
+                sequence = flow.metadata.get("rate_limit_ws_sequence", 0)
+                request_id = str(response_id or sequence)
+                self._inspect_error_payload(flow, payload, request_id)
+                tag = payload.get("type") if isinstance(payload, dict) else None
+                if sequence and isinstance(tag, str) and tag in RESPONSE_TERMINAL_EVENTS:
+                    self._report_rate_limit_result(flow, request_id, limited=False)
                 self._token_speed.observe("ws:" + flow.id, message.content)
                 self._token_speed.message_end("ws:" + flow.id)
         return None
@@ -673,7 +686,7 @@ class ProxyLoggerAddon:
     def _inspect_error_payload(self, flow, payload, request_id):
         if is_rate_limit(payload):
             _log("识别到限流或模型容量错误")
-            self._report_rate_limit(flow, request_id)
+            self._report_rate_limit_result(flow, request_id, limited=True)
         elif isinstance(payload, dict):
             response = payload.get("response")
             error = payload.get("error") or (response.get("error") if isinstance(response, dict) else None)
@@ -706,15 +719,18 @@ class ProxyLoggerAddon:
         metadata = request.get("client_metadata")
         return self._codex_turn_ids(metadata.get(_CODEX_TURN_METADATA_HEADER)) if isinstance(metadata, dict) else ()
 
-    def _report_rate_limit(self, flow, request_id):
+    def _report_rate_limit_result(self, flow, request_id, *, limited):
         token = flow.metadata.get("rate_limit_usage_token", "")
         if not token:
             return
         with self._rate_limit_lock:
-            seen = flow.metadata.setdefault("rate_limit_reported", set())
+            seen = flow.metadata.setdefault("rate_limit_reported", deque(maxlen=256))
             if request_id in seen:
                 return
-            seen.add(request_id)
+            seen.append(request_id)
+        if not limited:
+            self._report_control_event(f"{ProxyControlMessage.RATE_LIMIT_MISS} {token}")
+            return
         turn_ids = ()
         if self._should_use_selected_auth(flow):
             if request_id == "http":

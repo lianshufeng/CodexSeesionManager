@@ -31,6 +31,7 @@ class ProxyControlMessage(StrEnum):
     AUTH = "AUTH"
     USED = "USED"
     RATE_LIMIT = "RATE_LIMIT"
+    RATE_LIMIT_MISS = "RATE_LIMIT_MISS"
     DISCOVERY = "DISCOVERY"
     RESELECT = "RESELECT"
     PINGPONG = "PINGPONG"

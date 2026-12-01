@@ -2095,6 +2095,11 @@ class ProxyWindow:
                         if len(parts) in (2, 4):
                             self._post_ui(lambda values=parts[1:]: self._on_auth_rate_limit(*values))
                         continue
+                    if payload.startswith(ProxyControlMessage.RATE_LIMIT_MISS + " "):
+                        parts = payload.split()
+                        if len(parts) == 2:
+                            self._post_ui(lambda token=parts[1]: self._on_auth_rate_limit_miss(token))
+                        continue
                     if payload.startswith(ProxyControlMessage.KILL_RESULT + " "):
                         parts = payload.split()
                         try:
@@ -4116,6 +4121,12 @@ del "%~f0" >nul 2>nul
     def _format_auth_cooldown(self, row):
         seconds = self._auth_cooldown.remaining(self._auth_cooldown.key(row))
         return f"{seconds}秒" if seconds else ""
+
+    def _on_auth_rate_limit_miss(self, access_token):
+        for row in self._auth_rows_by_item.values():
+            if isinstance(row, AuthFileRow) and row.access_token == access_token:
+                self._auth_cooldown.miss(self._auth_cooldown.key(row))
+                break
 
     def _on_auth_rate_limit(self, access_token, thread_id="", turn_id=""):
         rows = self.auth_sync_service.list_auth_rows()

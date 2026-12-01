@@ -144,8 +144,8 @@ class ResponseTokenSpeedService:
             if not self._submit((ObservationKind.DATA, key, raw[offset:offset + 65536], encoding, now)):
                 break
 
-    def end(self, key: str) -> None:
-        self._submit((ObservationKind.END, key, b"", "", time.monotonic()))
+    def end(self, key: str, on_complete=None) -> None:
+        self._submit((ObservationKind.END, key, on_complete, "", time.monotonic()))
 
     def message_end(self, key: str) -> None:
         self._submit((ObservationKind.MESSAGE_END, key, b"", "", time.monotonic()))
@@ -224,6 +224,8 @@ class ResponseTokenSpeedService:
         state = self._streams.get(key)
         if state is None:
             if kind in (ObservationKind.END, ObservationKind.MESSAGE_END):
+                if kind == ObservationKind.END and raw is not None:
+                    raw()
                 return
             decoder = None
             if encoding in (ContentEncoding.GZIP, ContentEncoding.DEFLATE):
@@ -257,6 +259,8 @@ class ResponseTokenSpeedService:
             state["payload"].end(now)
             if kind == ObservationKind.END:
                 self._close_stream(key)
+                if raw is not None:
+                    raw()
             else:
                 state["buffer"] = ""
                 state["skip_event"] = False

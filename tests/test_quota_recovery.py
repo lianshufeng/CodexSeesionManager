@@ -13,6 +13,8 @@ from unittest.mock import Mock, patch
 from tkinter import ttk
 from uuid import uuid4
 
+from mitmproxy import http
+
 from app.models import CREDENTIAL_TYPE_CODEX_AUTH
 from app.services.auth_cooldown_service import AuthCooldownService
 from app.services.auth_sync_service import AuthFileRow
@@ -20,6 +22,7 @@ from app.services.auth_usage_service import AuthUsageService
 from app.services.app_server_mqtt_service import AppServerMqttService
 from app.services.proxy_logger_addon import ProxyLoggerAddon
 from app.services.quota_recovery_service import QuotaRecoveryService
+from app.services.response_token_speed_service import ResponseTokenSpeedService
 from app.ui.proxy_window import ProxyWindow
 from app.utils.chatgpt_usage_fetcher import UsageFetchResult
 
@@ -179,6 +182,22 @@ class AppServerBridgeAcceptance(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["deliveryUnknown"])
 
 class ProxyRateLimitAcceptance(unittest.TestCase):
+    def test_cooldown_accumulates_until_a_miss_and_caps_at_one_hour(self):
+        now = 0
+        cooldown = AuthCooldownService(clock=lambda: now)
+        self.assertEqual(cooldown.hit("a"), 60)
+        now = 30
+        self.assertEqual(cooldown.hit("a"), 210)
+        now = 700
+        cooldown.miss("b")
+        self.assertEqual(cooldown.hit("a"), 300)
+        cooldown.miss("a")
+        self.assertEqual(cooldown.remaining("a"), 300)
+        self.assertEqual(cooldown.hit("a"), 360)
+        for _ in range(10):
+            seconds = cooldown.hit("a")
+        self.assertEqual(seconds, 3600)
+
     def test_websocket_uses_each_request_metadata_without_reusing_old_turn(self):
         addon = ProxyLoggerAddon.__new__(ProxyLoggerAddon)
         addon._rate_limit_lock = threading.Lock()
@@ -205,6 +224,59 @@ class ProxyRateLimitAcceptance(unittest.TestCase):
         receive({"type": "response.create"}, True)
         receive(error, False)
         addon._report_control_event.assert_called_with("RATE_LIMIT token-a")
+
+        addon._report_control_event.reset_mock()
+        receive({"type": "response.create"}, True)
+        receive({"type": "response.output_text.delta", "response_id": "ok"}, False)
+        addon._report_control_event.assert_not_called()
+        completed = {"type": "response.completed", "response": {"id": "ok"}}
+        receive(completed, False)
+        receive(completed, False)
+        addon._report_control_event.assert_called_once_with("RATE_LIMIT_MISS token-a")
+
+    def test_http_limit_and_miss_are_reported_once_after_decoding(self):
+        addon = ProxyLoggerAddon.__new__(ProxyLoggerAddon)
+        addon._rate_limit_lock = threading.Lock()
+        addon._rate_limit_flows = {}
+        addon._download_bytes = 0
+        addon._mark_activity = addon._track_flow = addon._cleanup_flows = Mock()
+        addon._report_traffic = Mock()
+        addon._report_control_event = Mock()
+        speed = addon._token_speed = ResponseTokenSpeedService(Mock(), payload_observer=addon._observe_error_payload)
+        window = ProxyWindow.__new__(ProxyWindow)
+        window._auth_cooldown = AuthCooldownService(clock=lambda: 0)
+        row = AuthFileRow("a", "refresh-a", "", access_token="token-a")
+        window._auth_rows_by_item = {"row-a": row}
+
+        def respond(response, body=None):
+            addon._report_control_event.reset_mock()
+            flow = SimpleNamespace(id=str(uuid4()), request=SimpleNamespace(path="/responses", headers={}),
+                                   response=response, metadata={"rate_limit_usage_token": "token-a"})
+            addon.responseheaders(flow)
+            if body is not None:
+                flow.response.stream(body)
+                flow.response.stream(b"")
+                addon._report_control_event.assert_not_called()
+            addon.response(flow)
+            while not speed._queue.empty():
+                speed._handle(*speed._queue.get_nowait())
+            return addon._report_control_event.call_args.args[0]
+
+        error = b'data: {"type":"error","error":{"code":"rate_limit_exceeded"}}\n\n'
+        sse = {"content-type": "text/event-stream"}
+        self.assertEqual(respond(http.Response.make(429)), "RATE_LIMIT token-a")
+        addon._report_control_event.assert_called_once()
+        self.assertEqual(respond(http.Response.make(200, headers=sse), error), "RATE_LIMIT token-a")
+        addon._report_control_event.assert_called_once()
+        completed = b'data: {"type":"response.completed","response":{"id":"ok"}}\n\n'
+        self.assertEqual(respond(http.Response.make(200, headers=sse), completed), "RATE_LIMIT_MISS token-a")
+        addon._report_control_event.assert_called_once()
+        self.assertEqual(window._auth_cooldown.hit("a"), 60)
+        self.assertEqual(window._auth_cooldown.hit("a"), 240)
+        event, token = respond(http.Response.make(204)).split()
+        self.assertEqual(event, "RATE_LIMIT_MISS")
+        window._on_auth_rate_limit_miss(token)
+        self.assertEqual(window._auth_cooldown.hit("a"), 300)
 
 
 class UiQueueAcceptance(unittest.TestCase):
