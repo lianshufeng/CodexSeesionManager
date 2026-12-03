@@ -365,6 +365,20 @@ class FirstTextProxyAcceptance(unittest.TestCase):
             ws.send('{"type":"response.create"}')
             receive_websocket(ws, "response.completed", 3)
 
+            window._set_auto_load_target("refresh-b", "token-b", "account-b")
+            old_ws = connect_websocket("/responses/ws")
+            self.assertEqual(upstream.used.get(timeout=1), ("/responses/ws", "Bearer token-b"))
+            window._set_auto_load_target("refresh-c", "token-c", "account-c")
+            window._consume_proxy_kill_pending.return_value = hashlib.sha256(b"token-b").hexdigest()
+            window._record_proxy_kill_result = Mock()
+            ws.ping()
+            with self.assertRaises((websocket.WebSocketConnectionClosedException, ConnectionResetError)):
+                receive_websocket(old_ws, "unexpected", 5)
+            window._consume_proxy_kill_pending.return_value = ""
+            ws.send('{"type":"response.create"}')
+            receive_websocket(ws, "response.completed", 3)
+            window._record_proxy_kill_result.assert_called_with(1)
+
             if codex:
                 window._auth_cooldown = AuthCooldownService()
                 window._set_auto_load_target("refresh-a", "token-a", "account-a")
@@ -423,7 +437,8 @@ class FirstTextProxyAcceptance(unittest.TestCase):
         window._auto_load_target_refresh_token = "refresh-a"
         window._auto_load_target_access_token = "token-a"
         window._auto_load_target_account_id = "account-a"
-        window._auth_cooldown = AuthCooldownService(clock=lambda: 0)
+        clock = [10]
+        window._auth_cooldown = AuthCooldownService(clock=lambda: clock[0])
         row = AuthFileRow("account-a", "refresh-a", "", quota="90%, 90%", access_token="token-a")
         window.auth_sync_service = SimpleNamespace(list_auth_rows=lambda: [row])
         window.refresh_auth_files = Mock()
@@ -432,7 +447,62 @@ class FirstTextProxyAcceptance(unittest.TestCase):
         self.assertEqual(window._auth_cooldown.remaining("account-a"), 60)
         self.assertEqual(window._get_auto_load_target_access_token(), "")
         self.assertEqual(window._on_first_text_timeout("token-a", 2), PROXY_ACK_OK)
-        self.assertEqual(window._auth_cooldown.remaining("account-a"), 240)
+        self.assertEqual(window._auth_cooldown.remaining("account-a"), 60)
+        clock[0] = 71
+        self.assertEqual(window._on_first_text_timeout("token-a", 71, "text", 3), PROXY_ACK_OK)
+        self.assertEqual(window._auth_cooldown.remaining("account-a"), 0)
+        self.assertEqual(window._on_first_text_timeout("token-a", 71, "create", 71), PROXY_ACK_OK)
+        self.assertEqual(window._auth_cooldown.remaining("account-a"), 180)
+
+    def test_automatic_pingpong_preserves_new_account_and_active_old_rounds(self):
+        addon = ProxyLoggerAddon()
+        digest = hashlib.sha256(b"token-a").hexdigest()
+        addon._send_control_message = Mock(return_value=digest)
+        addon._report_control_event = Mock()
+        addon._reset_flow_tcp_connection = Mock(return_value=True)
+
+        def flow(name, token, pending=()):
+            return SimpleNamespace(id=name, live=True, websocket=object(), client_conn=object(),
+                                   request=SimpleNamespace(path="/responses"), metadata={
+                                       "rate_limit_usage_token": token, "first_text_ws_pending": pending,
+                                   })
+
+        old_idle = flow("old-idle", "token-a")
+        old_active = flow("old-active", "token-a", [object()])
+        new_active = flow("new-active", "token-b", [object()])
+        new_idle = flow("new-idle", "token-b")
+        unrelated = flow("unrelated", "token-c")
+        shared = flow("shared", "token-a")
+        shared.client_conn = new_active.client_conn
+        for current in (old_idle, old_active, new_active, new_idle, unrelated, shared):
+            addon._track_flow(current)
+        addon.handle_ping_pong_log()
+        addon._reset_flow_tcp_connection.assert_called_once_with(old_idle)
+        addon._report_control_event.assert_called_once_with("KILL_RESULT 1")
+
+        addon._reset_flow_tcp_connection.reset_mock()
+        addon._send_control_message.return_value = "1"
+        addon.handle_ping_pong_log()
+        addon._reset_flow_tcp_connection.assert_not_called()
+        addon._kill_active_flows_with_stats()
+        self.assertEqual(addon._reset_flow_tcp_connection.call_count, 6)
+
+    def test_pingpong_scope_resolves_old_account_without_exposing_token(self):
+        window = ProxyWindow.__new__(ProxyWindow)
+        window._auto_load_lock = threading.Lock()
+        window._auto_load_enabled = True
+        window._active_credential_type = CredentialType.CODEX_AUTH
+        window._auto_load_target_access_token = "token-b"
+        window._proxy_kill_pending = True
+        window._proxy_kill_next_allowed_at = 0
+        row = AuthFileRow("account-a", "refresh-a", "", access_token="token-a")
+        window._auth_rows_by_item = {"a": row}
+        for reason, value in ((ProxyKillReason.TOKEN_MISMATCH, "token-a"), (ProxyKillReason.QUOTA_DROP, "refresh-a")):
+            window._proxy_kill_pending_reason = reason
+            window._proxy_kill_pending_used_access_token = value
+            window._proxy_kill_attempt_in_flight = False
+            window._proxy_kill_next_allowed_at = 0
+            self.assertEqual(window._consume_proxy_kill_pending(), hashlib.sha256(b"token-a").hexdigest())
 
 
 class FirstTextEventAcceptance(unittest.IsolatedAsyncioTestCase):

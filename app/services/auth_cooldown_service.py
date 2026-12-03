@@ -22,11 +22,15 @@ class AuthCooldownService:
         return math.ceil(seconds)
 
     def miss(self, key):
-        until, _ = self._states.get(key, (0, 0))
-        if until > self._clock():
+        if key in self._states:
+            until, _ = self._states[key]
             self._states[key] = (until, 0)
-        else:
-            self._states.pop(key, None)
+
+    def hit_timeout(self, key, started_at):
+        previous = self._states.get(key)
+        if previous is not None and min(started_at, self._clock()) < previous[0]:
+            return None
+        return self.hit(key)
 
     def remaining(self, key):
         return max(0, math.ceil(self._states.get(key, (0, 0))[0] - self._clock()))

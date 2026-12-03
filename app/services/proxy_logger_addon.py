@@ -9,6 +9,7 @@ import socket
 import sys
 import time
 from collections import deque
+from hashlib import sha256
 from pathlib import Path
 from threading import Event, Lock, Thread
 from uuid import UUID
@@ -207,13 +208,10 @@ class ProxyLoggerAddon:
         killed, _tracked, _reset = self._kill_active_flows_with_stats()
         return killed
 
-    def _kill_active_flows_with_stats(self, websocket_only: bool = False) -> tuple[int, int, int]:
+    def _kill_active_flows_with_stats(self) -> tuple[int, int, int]:
         self._cleanup_flows()
         with self._flow_lock:
-            flows = [
-                flow for flow in self._live_flows.values()
-                if not websocket_only or getattr(flow, "websocket", None) is not None
-            ]
+            flows = list(self._live_flows.values())
         killed = 0
         reset = 0
         for flow in flows:
@@ -606,16 +604,32 @@ class ProxyLoggerAddon:
         return data.decode("utf-8", errors="ignore").strip()
 
     def handle_ping_pong_log(self) -> None:
-        if self._should_disconnect_on_pingpong():
-            killed, _tracked, _reset = self._kill_active_flows_with_stats(websocket_only=True)
+        scope = self._send_control_message(ProxyControlMessage.PINGPONG, read_response=True)
+        if len(scope) == 64 and all(char in "0123456789abcdef" for char in scope):
+            killed = self._disconnect_idle_websockets(scope)
             self._report_control_event(f"{ProxyControlMessage.KILL_RESULT} {killed}")
             if killed > 0:
                 _log(f"ping/pong 命中，已断开 {killed} 个代理连接")
             else:
                 _log("ping/pong 命中，但未找到可断开的代理连接")
 
-    def _should_disconnect_on_pingpong(self) -> bool:
-        return self._send_control_message(ProxyControlMessage.PINGPONG, read_response=True) == PROXY_ACK_YES
+    def _disconnect_idle_websockets(self, old_token_digest: str) -> int:
+        self._cleanup_flows()
+        with self._flow_lock:
+            flows = tuple(self._live_flows.values())
+        killed = 0
+        for flow in flows:
+            if (getattr(flow, "websocket", None) is None or not self._should_use_selected_auth(flow)
+                    or flow.metadata.get("first_text_ws_pending")
+                    or flow.metadata.get("first_text_ws_overflow")):
+                continue
+            token = flow.metadata.get("rate_limit_usage_token")
+            client = getattr(flow, "client_conn", None)
+            if (not token or sha256(token.encode()).hexdigest() != old_token_digest or client is None
+                    or any(other is not flow and getattr(other, "client_conn", None) is client for other in flows)):
+                continue
+            killed += self._reset_flow_tcp_connection(flow)
+        return killed
 
     def _should_manual_disconnect(self) -> bool:
         return self._send_control_message(ProxyControlMessage.MANUAL_KILL, read_response=True) == PROXY_ACK_YES
@@ -850,6 +864,8 @@ class ProxyLoggerAddon:
             if len(candidates) == 1:
                 item = candidates[0]
         if item is None:
+            if event == "response.created" and pending:
+                _log(f"响应创建未匹配: flow={flow.id} pending={len(pending)} at={received_at:.3f}")
             if not pending and not self._should_use_selected_auth(flow):
                 self._inspect_error_payload(flow, payload, response_id or "ws")
             return
@@ -962,6 +978,11 @@ class ProxyLoggerAddon:
             flow.metadata.setdefault("first_text_pending", {})[state.request_id] = None
         state.expired = True
         state.timeout_phase = "create" if state.created is None else "text"
+        created = "-" if state.created is None else f"{state.created:.3f}"
+        token = flow.metadata["rate_limit_usage_token"]
+        _log(f"模型请求超时: account={sha256(token.encode()).hexdigest()[:12]} "
+             f"flow={flow.id} request={state.request_id} phase={state.timeout_phase} "
+             f"sent={state.started_at:.3f} created={created}")
         self._first_text_loop.create_task(self._apply_first_text_timeout(flow, key, state))
 
     async def _report_first_text_delay(self, token, created, delay):
@@ -971,7 +992,7 @@ class ProxyLoggerAddon:
     async def _apply_first_text_timeout(self, flow, key, state):
         token = flow.metadata["rate_limit_usage_token"]
         stamp = state.started_at if state.timeout_phase == "create" else state.created
-        message = f"{ProxyControlMessage.FIRST_TEXT_TIMEOUT} {token} {stamp} {state.timeout_phase}"
+        message = f"{ProxyControlMessage.FIRST_TEXT_TIMEOUT} {token} {stamp} {state.timeout_phase} {state.started_at}"
         ack = await asyncio.to_thread(self._send_control_message, message, True, 1.5)
         with self._rate_limit_lock:
             deferred = flow.metadata["first_text_pending"].pop(state.request_id, None)
@@ -979,9 +1000,10 @@ class ProxyLoggerAddon:
                 flow.metadata.setdefault("rate_limit_reported", deque(maxlen=256)).append(state.request_id)
         if ack in (PROXY_ACK_OK, PROXY_ACK_YES):
             if (ack == PROXY_ACK_YES and flow.live and self._first_text_samples.get(key) is state
-                    and state.timer is not None and not state.timer.cancelled()
-                    and not self._disconnect_first_text(flow, state)):
-                _log("首字超时：未能单独断开目标连接")
+                    and state.timer is not None and not state.timer.cancelled()):
+                disconnected = self._disconnect_first_text(flow, state)
+                _log(f"超时断连: flow={flow.id} request={state.request_id} "
+                     f"phase={state.timeout_phase} disconnected={disconnected}")
         else:
             state.expired = False
             if deferred is not None:

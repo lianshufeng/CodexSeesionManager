@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import json
 import math
+from hashlib import sha256
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 import re
@@ -1138,27 +1139,28 @@ class ProxyWindow:
         with self._auto_load_lock:
             self._clear_proxy_kill_pending_locked()
 
-    def _consume_proxy_kill_pending(self) -> bool:
-        kill_message = ""
+    def _consume_proxy_kill_pending(self) -> str:
         with self._auto_load_lock:
-            if not self._is_proxy_kill_pending_locked():
-                return False
-            if self._proxy_kill_attempt_in_flight:
-                return False
+            if (not self._is_proxy_kill_pending_locked() or self._proxy_kill_attempt_in_flight
+                    or not self._auto_load_enabled or self._is_relay_active()):
+                return ""
             now = time.monotonic()
             if now < self._proxy_kill_next_allowed_at:
-                return False
+                return ""
+            old_token = self._proxy_kill_pending_used_access_token
+            if self._proxy_kill_pending_reason == ProxyKillReason.QUOTA_DROP:
+                old_token = next((row.access_token for row in tuple(self._auth_rows_by_item.values())
+                                  if isinstance(row, AuthFileRow) and row.refresh_token == old_token), "")
+            target = self._auto_load_target_access_token
+            if not old_token or not target or old_token == target:
+                self._clear_proxy_kill_pending_locked()
+                return ""
             self._proxy_kill_attempt_in_flight = True
             self._proxy_kill_next_allowed_at = now + _AUTO_LOAD_MISMATCH_WINDOW_SECONDS
-            kill_message = (
-                "[AutoLoad] WebSocket ping/pong 触发断开旧连接: "
-                f"reason={self._proxy_kill_pending_reason or '-'} "
-                f"target={self._proxy_kill_pending_access_token or '-'} "
-                f"actual={self._proxy_kill_pending_used_access_token or '-'}"
-            )
-        if kill_message:
-            print(kill_message, flush=True)
-        return True
+            reason = self._proxy_kill_pending_reason
+        scope = sha256(old_token.encode()).hexdigest()
+        print(f"[AutoLoad] WebSocket ping/pong 检查旧连接: reason={reason} account={scope[:12]}", flush=True)
+        return scope
 
     def _record_proxy_kill_result(self, killed: int) -> None:
         with self._auto_load_lock:
@@ -2111,7 +2113,7 @@ class ProxyWindow:
                         if len(parts) in (2, 4):
                             self._post_ui(lambda values=parts[1:]: self._on_auth_rate_limit(*values))
                         continue
-                    parts = payload.split(maxsplit=3)
+                    parts = payload.split(maxsplit=4)
                     if len(parts) >= 3 and parts[0] in (ProxyControlMessage.FIRST_TEXT_DELAY, ProxyControlMessage.FIRST_TEXT_TIMEOUT):
                         try:
                             stamp = float(parts[2])
@@ -2120,11 +2122,13 @@ class ProxyWindow:
                                 self._post_ui(lambda token=parts[1], at=stamp, seconds=delay:
                                               self._on_first_text_delay(token, at, seconds))
                             elif parts[0] == ProxyControlMessage.FIRST_TEXT_TIMEOUT:
-                                phase = parts[3] if len(parts) == 4 else "text"
+                                phase = parts[3] if len(parts) >= 4 else "text"
+                                started_at = float(parts[4]) if len(parts) == 5 else stamp
                                 if not self._closing:
                                     reply = conn.dup()
-                                    self._ui_queue.put(lambda token=parts[1], at=stamp, peer=reply, reason=phase:
-                                                       self._reply_first_text_timeout(peer, token, at, reason))
+                                    self._ui_queue.put(lambda token=parts[1], at=stamp, peer=reply,
+                                                       reason=phase, started=started_at:
+                                                       self._reply_first_text_timeout(peer, token, at, reason, started))
                         except (OSError, ValueError):
                             pass
                         continue
@@ -2186,7 +2190,8 @@ class ProxyWindow:
                         self._post_ui(self._recompute_auto_load_target)
                         continue
                     if payload == ProxyControlMessage.PINGPONG:
-                        conn.sendall(((PROXY_ACK_YES + "\n") if self._consume_proxy_kill_pending() else (PROXY_ACK_NO + "\n")).encode("utf-8"))
+                        scope = self._consume_proxy_kill_pending() or PROXY_ACK_NO
+                        conn.sendall((scope + "\n").encode("utf-8"))
                         continue
                     if payload == ProxyControlMessage.MANUAL_KILL:
                         conn.sendall(((PROXY_ACK_YES + "\n") if self._consume_manual_proxy_kill_pending() else (PROXY_ACK_NO + "\n")).encode("utf-8"))
@@ -4181,25 +4186,30 @@ del "%~f0" >nul 2>nul
         if row is not None:
             self._set_first_text_delay(self._auth_cooldown.key(row), stamp, f"{seconds:.2f} 秒")
 
-    def _reply_first_text_timeout(self, peer, token, stamp, phase):
+    def _reply_first_text_timeout(self, peer, token, stamp, phase, started_at):
         with peer:
-            ack = self._on_first_text_timeout(token, stamp, phase)
+            ack = self._on_first_text_timeout(token, stamp, phase, started_at)
             try:
                 peer.sendall((ack + "\n").encode("utf-8"))
             except OSError:
                 pass
 
-    def _on_first_text_timeout(self, token, stamp, phase="text"):
+    def _on_first_text_timeout(self, token, stamp, phase="text", started_at=None):
+        started_at = stamp if started_at is None else started_at
         if (not self._first_text_timeout_enabled or not math.isfinite(stamp)
+                or not math.isfinite(started_at) or started_at > stamp
                 or phase not in ("create", "text") or self._is_relay_active()):
             return PROXY_ACK_NO
         row = next((row for row in self.auth_sync_service.list_auth_rows() if row.access_token == token), None)
         if row is None:
             return PROXY_ACK_NO
         key = self._auth_cooldown.key(row)
-        self._set_first_text_delay(key, stamp, "超时")
-        seconds = self._auth_cooldown.hit(key)
         reason = "等待响应创建超时" if phase == "create" else "首字超时"
+        seconds = self._auth_cooldown.hit_timeout(key, started_at)
+        if seconds is None:
+            print(f"[AutoLoad] {reason}: account_id={row.account_id} 已计入该轮冷却", flush=True)
+            return PROXY_ACK_OK
+        self._set_first_text_delay(key, stamp, "超时")
         print(f"[AutoLoad] {reason}: account_id={row.account_id} 冷却={seconds}秒", flush=True)
         with self._auto_load_lock:
             if self._proxy_kill_pending_reason == ProxyKillReason.TOKEN_MISMATCH:
