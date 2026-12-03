@@ -673,6 +673,8 @@ class ProxyLoggerAddon:
             except (ValueError, UnicodeError):
                 payload = None
             self._inspect_error_payload(flow, payload, "http")
+            if self._is_successful_model_response(flow, payload, buffered=True):
+                self._report_rate_limit_result(flow, "http", limited=False)
         if self._is_account_setup_request(flow):
             path = str(getattr(flow.request, "path", "") or "").split("?", 1)[0]
             if self._is_workspace_settings(flow):
@@ -684,7 +686,6 @@ class ProxyLoggerAddon:
                 on_complete=lambda: self._stream_finished(flow),
             )
         elif resp.status_code != 101:
-            self._report_rate_limit_result(flow, "http", limited=resp.status_code == 429)
             self._token_speed.observe("http:" + flow.id, resp.raw_content or b"", resp.headers.get("content-encoding", "").strip().lower())
             self._token_speed.end("http:" + flow.id)
         self._protect_selected_auth_unauthorized_response(flow)
@@ -718,10 +719,13 @@ class ProxyLoggerAddon:
                 sequence = flow.metadata.get("rate_limit_ws_sequence", 0)
                 request_id = str(response_id or sequence)
                 self._inspect_error_payload(flow, payload, request_id)
-                tag = payload.get("type") if isinstance(payload, dict) else None
                 self._observe_first_text(flow, payload, received_at, request_id)
-                if sequence and isinstance(tag, str) and tag in RESPONSE_TERMINAL_EVENTS:
+                if (flow.metadata.get("rate_limit_ws_generation")
+                        and self._is_successful_model_response(flow, payload)):
                     self._report_rate_limit_result(flow, request_id, limited=False)
+                tag = payload.get("type") if isinstance(payload, dict) else None
+                if isinstance(tag, str) and tag in RESPONSE_TERMINAL_EVENTS:
+                    flow.metadata.pop("rate_limit_ws_generation", None)
                 self._token_speed.observe("ws:" + flow.id, message.content)
                 self._token_speed.message_end("ws:" + flow.id)
         return None
@@ -737,6 +741,10 @@ class ProxyLoggerAddon:
             flow = self._rate_limit_flows.get(key)
         if flow is not None:
             self._inspect_error_payload(flow, payload, "http")
+            if flow.metadata.get("token_speed_stream") and self._is_successful_model_response(
+                flow, payload, buffered=not key.startswith("sse:"),
+            ):
+                flow.metadata["model_response_completed"] = True
             loop = self._first_text_loop
             if loop is not None and key.startswith("sse:") and not self._stop_event.is_set():
                 loop.call_soon_threadsafe(self._observe_first_text, flow, payload, received_at, "http")
@@ -744,17 +752,49 @@ class ProxyLoggerAddon:
     def _stream_finished(self, flow):
         loop = self._first_text_loop
         if loop is not None and not self._stop_event.is_set():
-            loop.call_soon_threadsafe(self._finish_first_text, flow.id, "http")
-        self._report_rate_limit_result(flow, "http", limited=False)
+            loop.call_soon_threadsafe(self._finish_http_model_response, flow)
+        elif loop is None:
+            self._finish_http_model_response(flow)
+
+    def _finish_http_model_response(self, flow):
+        self._finish_first_text(flow.id, "http")
+        if flow.metadata.pop("model_response_completed", False):
+            if self._first_text_loop is None:
+                self._report_rate_limit_result(flow, "http", limited=False)
+            else:
+                self._first_text_loop.create_task(asyncio.to_thread(
+                    self._report_rate_limit_result, flow, "http", limited=False,
+                ))
+
+    def _is_successful_model_response(self, flow, payload, *, buffered=False):
+        if not isinstance(payload, dict) or not self._should_use_selected_auth(flow):
+            return False
+        if getattr(flow, "websocket", None) is None and not 200 <= flow.response.status_code < 300:
+            return False
+        if payload.get("error"):
+            return False
+        event = payload.get("type")
+        response = payload.get("response")
+        if buffered and payload.get("object") == "response":
+            response = payload
+        elif event not in ("response.completed", "response.done"):
+            return False
+        if not isinstance(response, dict) or response.get("error"):
+            return False
+        status = response.get("status")
+        return status == "completed" or (event == "response.completed" and status is None)
 
     def _first_text_websocket_request(self, flow, content):
-        if self._first_text_loop is None or not self._should_use_selected_auth(flow):
+        if not self._should_use_selected_auth(flow):
             return
         try:
             request = json.loads(content)
         except (ValueError, UnicodeError):
             return
         if isinstance(request, dict) and request.get("type") == "response.create":
+            flow.metadata["rate_limit_ws_generation"] = request.get("generate") is not False
+            if self._first_text_loop is None:
+                return
             pending = flow.metadata.get("first_text_ws_pending", 0)
             flow.metadata["first_text_ws_pending"] = pending + 1
             flow.metadata["first_text_ws_measure"] = not pending and request.get("generate") is not False

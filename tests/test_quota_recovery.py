@@ -214,11 +214,9 @@ class ProxyRateLimitAcceptance(unittest.TestCase):
             addon.websocket_message(flow)
 
         error = {"type": "error", "error": {"code": "usage_limit_reached"}}
-        with patch("app.services.proxy_logger_addon.json.loads", wraps=json.loads) as parse:
-            receive({"type": "response.create", "client_metadata": {
-                "x-codex-turn-metadata": json.dumps({"thread_id": thread_id, "turn_id": turn_id}),
-            }}, True)
-            parse.assert_not_called()
+        receive({"type": "response.create", "client_metadata": {
+            "x-codex-turn-metadata": json.dumps({"thread_id": thread_id, "turn_id": turn_id}),
+        }}, True)
         receive(error, False)
         addon._report_control_event.assert_called_once_with(f"RATE_LIMIT token-a {thread_id} {turn_id}")
         receive({"type": "response.create"}, True)
@@ -226,6 +224,16 @@ class ProxyRateLimitAcceptance(unittest.TestCase):
         addon._report_control_event.assert_called_with("RATE_LIMIT token-a")
 
         addon._report_control_event.reset_mock()
+        for terminal in (
+            {"type": "response.failed", "response": {"status": "failed"}},
+            {"type": "response.cancelled"},
+            {"type": "response.done", "response": {"status": "incomplete"}},
+        ):
+            receive({"type": "response.create"}, True)
+            receive(terminal, False)
+        receive({"type": "response.create", "generate": False}, True)
+        receive({"type": "response.completed", "response": {"id": "warmup"}}, False)
+        addon._report_control_event.assert_not_called()
         receive({"type": "response.create"}, True)
         receive({"type": "response.output_text.delta", "response_id": "ok"}, False)
         addon._report_control_event.assert_not_called()
@@ -244,15 +252,19 @@ class ProxyRateLimitAcceptance(unittest.TestCase):
         addon._report_control_event = Mock()
         speed = addon._token_speed = ResponseTokenSpeedService(Mock(), payload_observer=addon._observe_error_payload)
         window = ProxyWindow.__new__(ProxyWindow)
-        window._auth_cooldown = AuthCooldownService(clock=lambda: 0)
-        row = AuthFileRow("a", "refresh-a", "", access_token="token-a")
-        window._auth_rows_by_item = {"row-a": row}
+        now = 0
+        window._auth_cooldown = AuthCooldownService(clock=lambda: now)
+        window._auth_rows_by_item = {
+            key: AuthFileRow(key, f"refresh-{key}", "", access_token=f"token-{key}") for key in ("a", "b")
+        }
 
-        def respond(response, body=None):
+        def respond(response, body=None, *, path="/responses", token="token-a"):
             addon._report_control_event.reset_mock()
-            flow = SimpleNamespace(id=str(uuid4()), request=SimpleNamespace(path="/responses", headers={}),
-                                   response=response, metadata={"rate_limit_usage_token": "token-a"})
+            flow = SimpleNamespace(id=str(uuid4()), request=SimpleNamespace(path=path, headers={}),
+                                   response=response, metadata={"rate_limit_usage_token": token})
             addon.responseheaders(flow)
+            if body is None and callable(response.stream):
+                body = response.raw_content
             if body is not None:
                 flow.response.stream(body)
                 flow.response.stream(b"")
@@ -260,7 +272,8 @@ class ProxyRateLimitAcceptance(unittest.TestCase):
             addon.response(flow)
             while not speed._queue.empty():
                 speed._handle(*speed._queue.get_nowait())
-            return addon._report_control_event.call_args.args[0]
+            call = addon._report_control_event.call_args
+            return call.args[0] if call else None
 
         error = b'data: {"type":"error","error":{"code":"rate_limit_exceeded"}}\n\n'
         sse = {"content-type": "text/event-stream"}
@@ -272,11 +285,29 @@ class ProxyRateLimitAcceptance(unittest.TestCase):
         self.assertEqual(respond(http.Response.make(200, headers=sse), completed), "RATE_LIMIT_MISS token-a")
         addon._report_control_event.assert_called_once()
         self.assertEqual(window._auth_cooldown.hit("a"), 60)
-        self.assertEqual(window._auth_cooldown.hit("a"), 240)
-        event, token = respond(http.Response.make(204)).split()
-        self.assertEqual(event, "RATE_LIMIT_MISS")
-        window._on_auth_rate_limit_miss(token)
-        self.assertEqual(window._auth_cooldown.hit("a"), 300)
+        for body in (
+            b'data: {"type":"response.failed","response":{"status":"failed"}}\n\n',
+            b'data: {"type":"response.cancelled"}\n\n',
+            b'data: {"type":"response.done","response":{"status":"incomplete"}}\n\n',
+            b'data: {"type":"response.created"}\n\n',
+        ):
+            self.assertIsNone(respond(http.Response.make(200, headers=sse), body))
+        self.assertIsNone(respond(http.Response.make(204), path="/wham/usage"))
+        self.assertIsNone(respond(http.Response.make(200, headers=sse), completed, path="/wham/usage"))
+        self.assertIsNone(respond(http.Response.make(500, headers=sse), completed))
+        self.assertEqual(respond(http.Response.make(200, b'{"object":"response","status":"completed"}',
+                                                   {"content-type": "application/json"})),
+                         "RATE_LIMIT_MISS token-a")
+        success_b = respond(http.Response.make(200, headers=sse), completed, token="token-b")
+        self.assertEqual(success_b, "RATE_LIMIT_MISS token-b")
+        window._on_auth_rate_limit_miss(success_b.split()[1])
+        now = 61
+        self.assertEqual(window._auth_cooldown.hit("a"), 180)
+        success_a = respond(http.Response.make(200, headers=sse), completed)
+        self.assertEqual(success_a, "RATE_LIMIT_MISS token-a")
+        window._on_auth_rate_limit_miss(success_a.split()[1])
+        now = 242
+        self.assertEqual(window._auth_cooldown.hit("a"), 60)
 
 
 class UiQueueAcceptance(unittest.TestCase):

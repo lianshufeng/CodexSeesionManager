@@ -48,7 +48,7 @@ class ProxyControlMessage(StrEnum):
 PROXY_ACK_OK = "OK"
 PROXY_ACK_YES = "1"
 PROXY_ACK_NO = "0"
-FIRST_TEXT_TIMEOUT_SECONDS = 5
+FIRST_TEXT_TIMEOUT_SECONDS = 9
 
 
 class ResetCreditResult(StrEnum):
