@@ -442,7 +442,7 @@ class ProxyWindow:
                                         command=self._on_first_text_timeout_toggled)
         timeout_check.pack(side="right", padx=(0, 8))
         self._bind_widget_tooltip(timeout_check, (
-            f"响应创建后 {FIRST_TEXT_TIMEOUT_SECONDS} 秒内仍未收到首段文字时，当前账号进入冷却。"
+            f"等待响应创建或等待首段文字超过 {FIRST_TEXT_TIMEOUT_SECONDS} 秒时，当前账号进入冷却。"
             "有可用备选账号时，先换号，再断开可单独结束的超时连接。"
         ))
         ttk.Checkbutton(
@@ -2119,11 +2119,12 @@ class ProxyWindow:
                                 delay = float(parts[3])
                                 self._post_ui(lambda token=parts[1], at=stamp, seconds=delay:
                                               self._on_first_text_delay(token, at, seconds))
-                            elif parts[0] == ProxyControlMessage.FIRST_TEXT_TIMEOUT and len(parts) == 3:
+                            elif parts[0] == ProxyControlMessage.FIRST_TEXT_TIMEOUT:
+                                phase = parts[3] if len(parts) == 4 else "text"
                                 if not self._closing:
                                     reply = conn.dup()
-                                    self._ui_queue.put(lambda token=parts[1], at=stamp, peer=reply:
-                                                       self._reply_first_text_timeout(peer, token, at))
+                                    self._ui_queue.put(lambda token=parts[1], at=stamp, peer=reply, reason=phase:
+                                                       self._reply_first_text_timeout(peer, token, at, reason))
                         except (OSError, ValueError):
                             pass
                         continue
@@ -4180,17 +4181,17 @@ del "%~f0" >nul 2>nul
         if row is not None:
             self._set_first_text_delay(self._auth_cooldown.key(row), stamp, f"{seconds:.2f} 秒")
 
-    def _reply_first_text_timeout(self, peer, token, stamp):
+    def _reply_first_text_timeout(self, peer, token, stamp, phase):
         with peer:
-            ack = self._on_first_text_timeout(token, stamp)
+            ack = self._on_first_text_timeout(token, stamp, phase)
             try:
                 peer.sendall((ack + "\n").encode("utf-8"))
             except OSError:
                 pass
 
-    def _on_first_text_timeout(self, token, stamp):
+    def _on_first_text_timeout(self, token, stamp, phase="text"):
         if (not self._first_text_timeout_enabled or not math.isfinite(stamp)
-                or self._is_relay_active()):
+                or phase not in ("create", "text") or self._is_relay_active()):
             return PROXY_ACK_NO
         row = next((row for row in self.auth_sync_service.list_auth_rows() if row.access_token == token), None)
         if row is None:
@@ -4198,7 +4199,8 @@ del "%~f0" >nul 2>nul
         key = self._auth_cooldown.key(row)
         self._set_first_text_delay(key, stamp, "超时")
         seconds = self._auth_cooldown.hit(key)
-        print(f"[AutoLoad] 首字超时: account_id={row.account_id} 冷却={seconds}秒", flush=True)
+        reason = "等待响应创建超时" if phase == "create" else "首字超时"
+        print(f"[AutoLoad] {reason}: account_id={row.account_id} 冷却={seconds}秒", flush=True)
         with self._auto_load_lock:
             if self._proxy_kill_pending_reason == ProxyKillReason.TOKEN_MISMATCH:
                 self._clear_proxy_kill_pending_locked()

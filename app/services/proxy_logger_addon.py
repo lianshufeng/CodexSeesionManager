@@ -17,6 +17,7 @@ from mitmproxy import ctx, http
 from mitmproxy.net.http import status_codes
 from mitmproxy.proxy import events
 from mitmproxy.proxy.layers.http import HttpLayer, RequestProtocolError, ResponseHeaders, ResponseProtocolError
+from mitmproxy.proxy.layers.http._hooks import HttpRequestHook
 try:
     from app.models import CredentialType, ProxyControlMessage, FIRST_TEXT_TIMEOUT_SECONDS, PROXY_ACK_OK, PROXY_ACK_YES
 except ModuleNotFoundError as exc:
@@ -73,12 +74,25 @@ def _log(message: str) -> None:
 
 
 class FirstTextSample:
-    def __init__(self, created: float, request_id: str) -> None:
-        self.created = created
+    def __init__(self, request_id: str, started_at: float) -> None:
         self.request_id = request_id
+        self.started_at = started_at
+        self.created: float | None = None
+        self.timeout_phase = ""
         self.timer: asyncio.TimerHandle | None = None
         self.expired = False
         self.late_delay: float | None = None
+
+
+class WebSocketResponse:
+    def __init__(self, key, request):
+        self.key = key
+        self.generates = request.get("generate") is not False
+        self.lane = request.get("stream_id")
+        self.response_id = ""
+        self.interrupted = False
+        metadata = request.get("client_metadata")
+        self.turn_metadata = metadata.get(_CODEX_TURN_METADATA_HEADER) if isinstance(metadata, dict) else None
 
 
 class AbortFirstTextStream(events.MessageInjected[None]):
@@ -89,7 +103,10 @@ class FirstTextHttpLayer(HttpLayer):
     def event_to_child(self, child, event):
         if isinstance(event, ResponseHeaders) and self.streams.get(event.stream_id) is child:
             child.flow.metadata["first_text_http2_cancellable"] = True
-        yield from super().event_to_child(child, event)
+        for command in super().event_to_child(child, event):
+            if isinstance(command, HttpRequestHook) and command.flow.client_conn is self.context.client:
+                command.flow.metadata["first_text_http2_cancellable"] = True
+            yield command
 
     def _handle_event(self, event):
         if not isinstance(event, AbortFirstTextStream):
@@ -102,7 +119,9 @@ class FirstTextHttpLayer(HttpLayer):
         code = status_codes.CLIENT_CLOSED_REQUEST
         yield from self.event_to_child(stream, RequestProtocolError(stream.stream_id, "首字超时", code))
         client = self.connections[self.context.client]
-        yield from self.event_to_child(client, ResponseProtocolError(stream.stream_id, "首字超时", code))
+        yield from self.event_to_child(
+            client, ResponseProtocolError(stream.stream_id, "首字超时", status_codes.NO_RESPONSE),
+        )
 
 
 class ProxyLoggerAddon:
@@ -526,6 +545,8 @@ class ProxyLoggerAddon:
         if resp.status_code == 429:
             self._report_rate_limit_result(flow, "http", limited=True)
         content_type = resp.headers.get("content-type", "").lower()
+        if resp.status_code != 200 or "text/event-stream" not in content_type:
+            self._finish_first_text(flow.id, "http")
         if "text/event-stream" not in content_type and not resp.stream and not (resp.status_code == 200 and self._should_use_selected_auth(flow)):
             return
         previous_stream = resp.stream
@@ -658,6 +679,14 @@ class ProxyLoggerAddon:
             self._report_access_token_used(usage_token, self._is_workspace_discovery(flow))
         self._upload_bytes += self._estimate_http_bytes(flow.request.headers, flow.request.raw_content)
         self._report_traffic()
+        if (self._first_text_timeout_enabled and use_selected_auth and usage_token and not relay_model
+                and flow.request.method == "POST"):
+            try:
+                request = json.loads(flow.request.get_text(strict=False) or "")
+            except ValueError:
+                request = None
+            if isinstance(request, dict) and request.get("stream") is True:
+                self._start_first_text(flow, "http", time.monotonic())
 
     def response(self, flow: http.HTTPFlow) -> None:
         self._mark_activity()
@@ -686,6 +715,7 @@ class ProxyLoggerAddon:
                 on_complete=lambda: self._stream_finished(flow),
             )
         elif resp.status_code != 101:
+            self._finish_first_text(flow.id, "http")
             self._token_speed.observe("http:" + flow.id, resp.raw_content or b"", resp.headers.get("content-encoding", "").strip().lower())
             self._token_speed.end("http:" + flow.id)
         self._protect_selected_auth_unauthorized_response(flow)
@@ -702,30 +732,13 @@ class ProxyLoggerAddon:
         if flow.websocket and flow.websocket.messages:
             message = flow.websocket.messages[-1]
             if message.from_client:
-                self._first_text_websocket_request(flow, message.content)
-                flow.metadata["rate_limit_ws_sequence"] = flow.metadata.get("rate_limit_ws_sequence", 0) + 1
-                flow.metadata.pop("rate_limit_ws_response_id", None)
-            if not message.from_client:
+                self._first_text_websocket_request(flow, message.content, received_at)
+            else:
                 try:
                     payload = json.loads(message.content)
                 except (ValueError, UnicodeError):
                     payload = None
-                response = (payload.get("response") or {}) if isinstance(payload, dict) else {}
-                response_id = payload.get("response_id") if isinstance(payload, dict) else None
-                response_id = response_id or (response.get("id") if isinstance(response, dict) else None)
-                if response_id:
-                    flow.metadata["rate_limit_ws_response_id"] = str(response_id)
-                response_id = response_id or flow.metadata.get("rate_limit_ws_response_id")
-                sequence = flow.metadata.get("rate_limit_ws_sequence", 0)
-                request_id = str(response_id or sequence)
-                self._inspect_error_payload(flow, payload, request_id)
-                self._observe_first_text(flow, payload, received_at, request_id)
-                if (flow.metadata.get("rate_limit_ws_generation")
-                        and self._is_successful_model_response(flow, payload)):
-                    self._report_rate_limit_result(flow, request_id, limited=False)
-                tag = payload.get("type") if isinstance(payload, dict) else None
-                if isinstance(tag, str) and tag in RESPONSE_TERMINAL_EVENTS:
-                    flow.metadata.pop("rate_limit_ws_generation", None)
+                self._observe_websocket_response(flow, payload, received_at)
                 self._token_speed.observe("ws:" + flow.id, message.content)
                 self._token_speed.message_end("ws:" + flow.id)
         return None
@@ -784,20 +797,88 @@ class ProxyLoggerAddon:
         status = response.get("status")
         return status == "completed" or (event == "response.completed" and status is None)
 
-    def _first_text_websocket_request(self, flow, content):
+    def _first_text_websocket_request(self, flow, content, received_at):
         if not self._should_use_selected_auth(flow):
             return
         try:
             request = json.loads(content)
         except (ValueError, UnicodeError):
             return
-        if isinstance(request, dict) and request.get("type") == "response.create":
-            flow.metadata["rate_limit_ws_generation"] = request.get("generate") is not False
-            if self._first_text_loop is None:
-                return
-            pending = flow.metadata.get("first_text_ws_pending", 0)
-            flow.metadata["first_text_ws_pending"] = pending + 1
-            flow.metadata["first_text_ws_measure"] = not pending and request.get("generate") is not False
+        if not isinstance(request, dict):
+            return
+        pending = flow.metadata.setdefault("first_text_ws_pending", [])
+        if request.get("type") == "response.interrupt":
+            response_id = request.get("response_id")
+            for item in pending:
+                if response_id and item.response_id == response_id:
+                    item.interrupted = True
+                    self._finish_first_text(flow.id, item.key)
+            return
+        if request.get("type") != "response.create":
+            return
+        if len(pending) >= 128:
+            flow.metadata["first_text_ws_overflow"] = True
+            return
+        sequence = flow.metadata.get("rate_limit_ws_sequence", 0) + 1
+        flow.metadata["rate_limit_ws_sequence"] = sequence
+        item = WebSocketResponse(f"ws:{sequence}", request)
+        pending.append(item)
+        if item.generates and flow.metadata.get("rate_limit_usage_token"):
+            self._start_first_text(flow, item.key, received_at)
+
+    def _observe_websocket_response(self, flow, payload, received_at):
+        if not isinstance(payload, dict) or not isinstance(event := payload.get("type"), str):
+            return
+        response = payload.get("response")
+        response_id = payload.get("response_id") or (response.get("id") if isinstance(response, dict) else None)
+        response_id = response_id if isinstance(response_id, str) else ""
+        finished = flow.metadata.setdefault("first_text_ws_finished", deque(maxlen=128))
+        if response_id and response_id in finished:
+            return
+        pending = flow.metadata.get("first_text_ws_pending", [])
+        item = next((item for item in pending if response_id and item.response_id == response_id), None)
+        if item is None and (event == "response.created" or event in RESPONSE_TERMINAL_EVENTS):
+            lane = payload.get("stream_id")
+            item = next((item for item in pending if not item.response_id
+                         and (lane is None or item.lane == lane)), None)
+        if item is None and not response_id and len(pending) == 1:
+            item = pending[0]
+        if item is None and not response_id and event in ("response.output_text.delta", "response.output_item.added"):
+            lane = payload.get("stream_id")
+            candidates = [item for item in pending if item.generates and item.response_id
+                          and (lane is None or item.lane == lane)]
+            if len(candidates) == 1:
+                item = candidates[0]
+        if item is None:
+            if not pending and not self._should_use_selected_auth(flow):
+                self._inspect_error_payload(flow, payload, response_id or "ws")
+            return
+        if response_id:
+            item.response_id = response_id
+        self._inspect_error_payload(flow, payload, item.key)
+        if item.generates and not item.interrupted:
+            self._observe_first_text(flow, payload, received_at, item.key)
+            if self._is_successful_model_response(flow, payload):
+                self._report_rate_limit_result(flow, item.key, limited=False)
+        if event in RESPONSE_TERMINAL_EVENTS:
+            if item.response_id:
+                finished.append(item.response_id)
+            pending.remove(item)
+
+    def _start_first_text(self, flow, request_id, received_at):
+        if self._first_text_loop is None:
+            return
+        key = (flow.id, request_id)
+        state = self._first_text_samples[key] = FirstTextSample(request_id, received_at)
+        self._arm_first_text(flow, key, state, received_at)
+        return state
+
+    def _arm_first_text(self, flow, key, state, since):
+        if self._first_text_timeout_enabled:
+            remaining = max(0, since + FIRST_TEXT_TIMEOUT_SECONDS - time.monotonic())
+            state.timer = self._first_text_loop.call_later(
+                remaining, self._first_text_deadline, flow, key, state, since,
+            )
 
     def _observe_first_text(self, flow, payload, received_at, request_id):
         loop = self._first_text_loop
@@ -812,26 +893,28 @@ class ProxyLoggerAddon:
             return
         state = self._first_text_samples.get(key)
         if event in RESPONSE_TERMINAL_EVENTS:
-            if request_id != "http":
-                finished = flow.metadata.setdefault("first_text_ws_finished", deque(maxlen=64))
-                if request_id in finished:
-                    return
-                finished.append(request_id)
-                flow.metadata["first_text_ws_pending"] = max(0, flow.metadata.get("first_text_ws_pending", 0) - 1)
             self._finish_first_text(*key)
             return
-        if event == "response.created" and state is None:
-            if request_id != "http" and not flow.metadata.get("first_text_ws_measure"):
-                return
+        if event == "response.created" and (state is None or state.created is None):
             started = flow.metadata.setdefault("first_text_started", deque(maxlen=64))
             if request_id in started:
                 return
             started.append(request_id)
-            state = self._first_text_samples[key] = FirstTextSample(received_at, request_id)
-            if self._first_text_timeout_enabled:
-                remaining = max(0, received_at + FIRST_TEXT_TIMEOUT_SECONDS - time.monotonic())
-                state.timer = loop.call_later(remaining, self._first_text_deadline, flow, key, state)
+            if state is None:
+                state = self._first_text_samples[key] = FirstTextSample(request_id, received_at)
+            elif received_at - state.started_at >= FIRST_TEXT_TIMEOUT_SECONDS:
+                self._expire_first_text(flow, key, state)
+            state.created = received_at
+            if not state.expired:
+                if state.timer is not None:
+                    state.timer.cancel()
+                self._arm_first_text(flow, key, state, received_at)
         elif state and event == "response.output_text.delta" and isinstance(payload.get("delta"), str) and payload["delta"]:
+            if state.created is None:
+                if received_at - state.started_at >= FIRST_TEXT_TIMEOUT_SECONDS:
+                    self._expire_first_text(flow, key, state)
+                self._finish_first_text(*key)
+                return
             delay = max(0, received_at - state.created)
             if delay >= FIRST_TEXT_TIMEOUT_SECONDS:
                 self._expire_first_text(flow, key, state)
@@ -855,19 +938,22 @@ class ProxyLoggerAddon:
             if state and state.timer is not None:
                 state.timer.cancel()
 
-    def _first_text_deadline(self, flow, key, state):
+    def _first_text_deadline(self, flow, key, state, since):
         # SSE 解码在后台进行，先处理截止前已经到达代理的响应片段。
-        if state.request_id == "http":
+        stream_key = flow.metadata.get("token_speed_key") if state.request_id == "http" else None
+        if stream_key:
             loop = self._first_text_loop
             self._token_speed.after_observations(
-                flow.metadata["token_speed_key"],
-                lambda: loop.call_soon_threadsafe(self._expire_first_text, flow, key, state),
+                stream_key,
+                lambda: loop.call_soon_threadsafe(self._expire_first_text, flow, key, state, since),
             )
         else:
-            self._expire_first_text(flow, key, state)
+            self._expire_first_text(flow, key, state, since)
 
-    def _expire_first_text(self, flow, key, state):
+    def _expire_first_text(self, flow, key, state, since=None):
+        phase_start = state.created if state.created is not None else state.started_at
         if (self._first_text_samples.get(key) is not state or not flow.live or state.expired
+                or (since is not None and phase_start != since)
                 or state.timer is None or state.timer.cancelled()):
             return
         with self._rate_limit_lock:
@@ -875,6 +961,7 @@ class ProxyLoggerAddon:
                 return
             flow.metadata.setdefault("first_text_pending", {})[state.request_id] = None
         state.expired = True
+        state.timeout_phase = "create" if state.created is None else "text"
         self._first_text_loop.create_task(self._apply_first_text_timeout(flow, key, state))
 
     async def _report_first_text_delay(self, token, created, delay):
@@ -883,7 +970,8 @@ class ProxyLoggerAddon:
 
     async def _apply_first_text_timeout(self, flow, key, state):
         token = flow.metadata["rate_limit_usage_token"]
-        message = f"{ProxyControlMessage.FIRST_TEXT_TIMEOUT} {token} {state.created}"
+        stamp = state.started_at if state.timeout_phase == "create" else state.created
+        message = f"{ProxyControlMessage.FIRST_TEXT_TIMEOUT} {token} {stamp} {state.timeout_phase}"
         ack = await asyncio.to_thread(self._send_control_message, message, True, 1.5)
         with self._rate_limit_lock:
             deferred = flow.metadata["first_text_pending"].pop(state.request_id, None)
@@ -902,8 +990,12 @@ class ProxyLoggerAddon:
                 await self._report_first_text_delay(token, state.created, state.late_delay)
 
     def _disconnect_first_text(self, flow, state):
-        if state.request_id != "http" and flow.metadata.get("first_text_ws_pending") != 1:
-            return False
+        if state.request_id != "http":
+            pending = flow.metadata.get("first_text_ws_pending", ())
+            if flow.metadata.get("first_text_ws_overflow") or any(
+                item.generates and item.key != state.request_id for item in pending
+            ):
+                return False
         proxyserver = ctx.master.addons.get("proxyserver")
         handler = proxyserver.connections.get(flow.client_conn.id)
         if handler is None:
@@ -946,20 +1038,6 @@ class ProxyLoggerAddon:
         except (ValueError, TypeError, KeyError, AttributeError):
             return ()
 
-    def _websocket_turn_ids(self, flow):
-        # 只有识别到限流时才解析客户端请求，避免在代理事件循环里重复解析正常请求。
-        content = next((message.content for message in reversed(flow.websocket.messages) if message.from_client), None)
-        if content is None:
-            return ()
-        try:
-            request = json.loads(content)
-        except (ValueError, UnicodeError):
-            return ()
-        if not isinstance(request, dict) or request.get("type") != "response.create":
-            return ()
-        metadata = request.get("client_metadata")
-        return self._codex_turn_ids(metadata.get(_CODEX_TURN_METADATA_HEADER)) if isinstance(metadata, dict) else ()
-
     def _report_rate_limit_result(self, flow, request_id, *, limited):
         token = flow.metadata.get("rate_limit_usage_token", "")
         if not token:
@@ -981,7 +1059,10 @@ class ProxyLoggerAddon:
             if request_id == "http":
                 turn_ids = self._codex_turn_ids(flow.request.headers.get(_CODEX_TURN_METADATA_HEADER))
             else:
-                turn_ids = self._websocket_turn_ids(flow)
+                item = next((item for item in flow.metadata.get("first_text_ws_pending", ())
+                             if item.key == request_id), None)
+                if item is not None:
+                    turn_ids = self._codex_turn_ids(item.turn_metadata)
         self._report_control_event(" ".join((ProxyControlMessage.RATE_LIMIT, token, *turn_ids)))
 
     def websocket_start(self, flow: http.HTTPFlow) -> None:

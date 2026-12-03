@@ -432,7 +432,7 @@ class CorrectTrafficUiAcceptance(unittest.TestCase):
         reply = Future()
         reply.set_result({"result": {"data": [failed_turn(thread_id, turn_id)["params"]["turn"]]}})
         window._app_server_mqtt = SimpleNamespace(request=Mock(return_value=reply))
-        addon = ProxyLoggerAddon.__new__(ProxyLoggerAddon)
+        addon = ProxyLoggerAddon()
         addon._rate_limit_flows = {}
         addon._rate_limit_lock = threading.Lock()
         addon._report_control_event = Mock(

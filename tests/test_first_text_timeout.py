@@ -83,19 +83,27 @@ class MockResponses(BaseHTTPRequestHandler):
         def send(kind, **values):
             self.connection.sendall(connection.send(TextMessage(data=json.dumps({"type": kind, **values}))))
 
+        requests = []
         for index in range(2):
-            while data := self.connection.recv(65536):
-                connection.receive_data(data)
-                messages = list(connection.events())
-                if any(isinstance(message, CloseConnection) for message in messages):
+            while not requests:
+                data = self.connection.recv(65536)
+                if not data:
                     return
-                if any(isinstance(message, TextMessage) for message in messages):
-                    break
-            else:
-                return
+                connection.receive_data(data)
+                for message in connection.events():
+                    if isinstance(message, CloseConnection):
+                        return
+                    if isinstance(message, TextMessage) and message.message_finished:
+                        requests.append(message)
+            requests.pop(0)
             response_id = f"response-{index}"
             send("response.created", response={"id": response_id})
+            if self.path.endswith("/overlap") and index == 0:
+                continue
             if index == 1 and token == "Bearer token-a":
+                if self.path.endswith("/overlap"):
+                    send("response.completed", response={"id": "response-0"})
+                    send("response.completed", response={"id": "response-0"})
                 self.server.release.wait(FIRST_TEXT_TIMEOUT_SECONDS + 5)
             send("response.output_text.delta", response_id=response_id, delta="ok")
             send("response.completed", response={"id": response_id})
@@ -104,6 +112,8 @@ class MockResponses(BaseHTTPRequestHandler):
         token = self.headers.get("Authorization")
         self.server.used.put((self.path, token))
         self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if self.path.endswith("/no-created") and token == "Bearer token-b":
+            self.server.release.wait(FIRST_TEXT_TIMEOUT_SECONDS + 5)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Transfer-Encoding", "chunked")
@@ -136,7 +146,9 @@ class MockResponses(BaseHTTPRequestHandler):
                 self.wfile.write(b"0\r\n\r\n")
                 return
             chunk(event("response.created"))
-            if self.path.endswith("/hold") or self.path.endswith("/slow") and token == "Bearer token-a":
+            if self.path.endswith("/hold"):
+                self.server.release.wait(3 * FIRST_TEXT_TIMEOUT_SECONDS + 10)
+            elif self.path.endswith("/slow") and token == "Bearer token-a":
                 self.server.release.wait(FIRST_TEXT_TIMEOUT_SECONDS + 5)
             chunk(event("response.output_text.delta", delta="ok") + event("response.completed"), zlib.Z_FINISH)
             self.wfile.write(b"0\r\n\r\n")
@@ -182,9 +194,11 @@ class FirstTextProxyAcceptance(unittest.TestCase):
             window._first_text_timeout_enabled = False
             window._first_text_delays = {}
             window._auth_rows_by_item = {}
-            window._auth_cooldown = AuthCooldownService()
+            clock = [0]
+            window._auth_cooldown = AuthCooldownService(clock=lambda: clock[0])
             rows = [AuthFileRow("account-a", "refresh-a", "", quota="90%, 90%", access_token="token-a"),
-                    AuthFileRow("account-b", "refresh-b", "", quota="50%, 50%", access_token="token-b")]
+                    AuthFileRow("account-b", "refresh-b", "", quota="50%, 50%", access_token="token-b"),
+                    AuthFileRow("account-c", "refresh-c", "", quota="10%, 10%", access_token="token-c")]
             window.auth_sync_service = SimpleNamespace(list_auth_rows=lambda: rows)
             window.quota_warmup_var = SimpleNamespace(get=lambda: False)
             window.refresh_auth_files = Mock()
@@ -250,10 +264,13 @@ class FirstTextProxyAcceptance(unittest.TestCase):
             peer.sendall(h2_client.data_to_send())
 
             def send(stream_id, path, token):
+                body = b'{"stream":true}'
                 h2_client.send_headers(stream_id, [
                     (":method", "POST"), (":scheme", "https"), (":authority", origin),
                     (":path", path), ("authorization", "Bearer " + token),
-                ], end_stream=True)
+                    ("content-type", "application/json"), ("content-length", str(len(body))),
+                ])
+                h2_client.send_data(stream_id, body, end_stream=True)
                 peer.sendall(h2_client.data_to_send())
 
             def collect(predicate, timeout):
@@ -283,9 +300,9 @@ class FirstTextProxyAcceptance(unittest.TestCase):
                 return any(isinstance(entry, kind) and getattr(entry, "stream_id", None) == stream_id
                            for entry in events)
 
-            send(1, "/responses/hold", "token-b")
+            send(1, "/responses/hold", "token-c")
             collect(lambda events: has(events, h2.events.DataReceived, 1), 5)
-            self.assertEqual(upstream.used.get(timeout=1), ("/responses/hold", "Bearer token-b"))
+            self.assertEqual(upstream.used.get(timeout=1), ("/responses/hold", "Bearer token-c"))
             window._auto_load_enabled = True
             window._first_text_timeout_enabled = True
             send(3, "/responses/slow", "original-token")
@@ -294,17 +311,21 @@ class FirstTextProxyAcceptance(unittest.TestCase):
             collect(lambda events: has(events, h2.events.StreamReset, 3), FIRST_TEXT_TIMEOUT_SECONDS + 4)
             self.assertEqual(window._auto_load_target_access_token, "token-b")
             self.assertEqual(window._first_text_delays["account-a"][1], "超时")
-            self.assertGreater(window._auth_cooldown.remaining("account-a"), 50)
+            self.assertEqual(window._auth_cooldown.remaining("account-a"), 60)
             self.assertEqual(window._auth_cooldown.remaining("account-b"), 0)
             send(5, "/responses/slow", "original-token")
             collect(lambda events: has(events, h2.events.StreamEnded, 5), 5)
             self.assertEqual(upstream.used.get(timeout=1), ("/responses/slow", "Bearer token-b"))
+            clock[0] = 61
+            send(7, "/responses/no-created", "original-token")
+            self.assertEqual(upstream.used.get(timeout=3), ("/responses/no-created", "Bearer token-b"))
+            collect(lambda events: has(events, h2.events.StreamReset, 7), FIRST_TEXT_TIMEOUT_SECONDS + 4)
+            self.assertEqual(window._auth_cooldown.remaining("account-b"), 60)
+            self.assertEqual(window._auto_load_target_access_token, "token-a")
             upstream.release.set()
             collect(lambda events: has(events, h2.events.StreamEnded, 1), 5)
 
             upstream.release.clear()
-            window._auth_cooldown = AuthCooldownService()
-            window._set_auto_load_target("refresh-a", "token-a", "account-a")
             ws_options = {
                 "http_proxy_host": "127.0.0.1", "http_proxy_port": proxy_port,
                 "http_no_proxy": ["nevermatch.invalid"], "timeout": 3,
@@ -312,8 +333,8 @@ class FirstTextProxyAcceptance(unittest.TestCase):
                 "header": ["Authorization: Bearer original-token"],
             }
 
-            def connect_websocket():
-                ws = websocket.create_connection(f"wss://{origin}/responses/ws", **ws_options)
+            def connect_websocket(path):
+                ws = websocket.create_connection(f"wss://{origin}{path}", **ws_options)
                 stack.callback(ws.shutdown)
                 ws.settimeout(0.1)
                 return ws
@@ -330,17 +351,17 @@ class FirstTextProxyAcceptance(unittest.TestCase):
                         continue
                 self.fail(f"未收到 WebSocket 事件 {terminal}。\n{log_path.read_text(encoding='utf-8', errors='replace')}")
 
-            ws = connect_websocket()
-            self.assertEqual(upstream.used.get(timeout=1), ("/responses/ws", "Bearer token-a"))
-            ws.send('{"type":"response.create"}')
-            receive_websocket(ws, "response.completed", 3)
+            ws = connect_websocket("/responses/overlap")
+            self.assertEqual(upstream.used.get(timeout=1), ("/responses/overlap", "Bearer token-a"))
+            ws.send('{"type":"response.create","generate":false}')
             ws.send('{"type":"response.create"}')
             with self.assertRaises(websocket.WebSocketConnectionClosedException):
-                receive_websocket(ws, "response.completed", FIRST_TEXT_TIMEOUT_SECONDS + 4)
-            self.assertEqual(window._auto_load_target_access_token, "token-b")
-            self.assertEqual(window._auth_cooldown.remaining("account-b"), 0)
-            ws = connect_websocket()
-            self.assertEqual(upstream.used.get(timeout=1), ("/responses/ws", "Bearer token-b"))
+                receive_websocket(ws, "unexpected", FIRST_TEXT_TIMEOUT_SECONDS + 4)
+            self.assertEqual(window._auth_cooldown.remaining("account-a"), 180)
+            self.assertEqual(window._auto_load_target_access_token, "token-c")
+            self.assertEqual(window._auth_cooldown.remaining("account-c"), 0)
+            ws = connect_websocket("/responses/ws")
+            self.assertEqual(upstream.used.get(timeout=1), ("/responses/ws", "Bearer token-c"))
             ws.send('{"type":"response.create"}')
             receive_websocket(ws, "response.completed", 3)
 
@@ -468,6 +489,30 @@ class FirstTextEventAcceptance(unittest.IsolatedAsyncioTestCase):
         addon._send_control_message.assert_called_once()
         addon._report_control_event.assert_not_called()
         self.assertEqual(list(flow.metadata["rate_limit_reported"]), ["http"])
+
+    async def test_websocket_creation_deadline_is_independent_of_older_round(self):
+        addon, flow = self.addon, self.flow
+        flow.websocket = object()
+        addon._first_text_timeout_enabled = True
+        addon._apply_first_text_timeout = AsyncMock()
+        started = time.monotonic()
+        addon._first_text_websocket_request(flow, '{"type":"response.create","generate":false}', started)
+        addon._observe_websocket_response(flow, {"type": "response.created", "response_id": "warm"}, started)
+        addon._first_text_websocket_request(flow, '{"type":"response.create"}', started)
+        key = (flow.id, "ws:2")
+        state = addon._first_text_samples[key]
+        for _ in range(2):
+            addon._observe_websocket_response(flow, {"type": "response.completed", "response_id": "warm"}, started)
+        addon._first_text_deadline(flow, key, state, started)
+        await asyncio.sleep(0)
+        addon._apply_first_text_timeout.assert_awaited_once_with(flow, key, state)
+        self.assertEqual(state.timeout_phase, "create")
+        addon._observe_websocket_response(flow, {"type": "response.created", "response_id": "new"},
+                                          started + FIRST_TEXT_TIMEOUT_SECONDS)
+        addon._expire_first_text(flow, key, state)
+        await asyncio.sleep(0)
+        addon._apply_first_text_timeout.assert_awaited_once()
+        addon._finish_first_text(*key)
 
 
 if __name__ == "__main__":
