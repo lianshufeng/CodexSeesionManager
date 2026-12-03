@@ -124,19 +124,22 @@ class AuthSyncService:
             self._quota_refresh_time_5h_by_refresh_token = dict(quota_refresh_time_5h_by_refresh_token)
             self._quota_refresh_time_7d_by_refresh_token = dict(quota_refresh_time_7d_by_refresh_token)
 
-    @_serialize_auth_files
     def increment_traffic_by_access_token(self, access_token: str) -> bool:
+        return bool(self.record_traffic_by_access_token(access_token))
+
+    @_serialize_auth_files
+    def record_traffic_by_access_token(self, access_token: str) -> str:
         token = access_token.strip()
         if not token:
-            return False
+            return ""
 
         refresh_token = self._resolve_refresh_token_by_access_token(token)
         if not refresh_token:
-            return False
+            return ""
 
         with self._state_lock:
             self._traffic_by_refresh_token[refresh_token] = self._traffic_by_refresh_token.get(refresh_token, 0) + 1
-        return True
+        return refresh_token
 
     def _resolve_refresh_token_by_access_token(self, access_token: str) -> str:
         with self._state_lock:
