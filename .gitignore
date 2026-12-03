@@ -23,3 +23,4 @@
 !/tests/test_quota_recovery.py
 !/tests/test_app_server_auto_start.py
 !/tests/test_first_text_timeout.py
+/attachments
