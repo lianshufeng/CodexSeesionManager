@@ -775,7 +775,7 @@ class AppServerMqttService:
                     failures += 1
                     self._record('MQTT 重连失败', f'PID {target.pid} · {type(exc).__name__}')
 
-        buffers = {'input': b'', 'output': b''}
+        buffers = {'input': bytearray(), 'output': bytearray()}
         requests = OrderedDict()
         parent_buffers = {}
         parent_requests = OrderedDict()
@@ -796,7 +796,7 @@ class AppServerMqttService:
             parent_requests.clear()
             input_requests.clear()
             if stream != 'parent':
-                buffers[stream] = b''
+                buffers[stream].clear()
                 resync.add(stream)
                 requests.clear()
                 if stream == 'output':
@@ -932,8 +932,16 @@ class AppServerMqttService:
                         if not boundary:
                             continue
                         resync.remove(direction)
-                    lines = (buffers[direction] + data).split(b'\n')
-                    buffers[direction] = lines.pop()
+                    buffer = buffers[direction]
+                    boundary = data.find(b'\n')
+                    if boundary < 0:
+                        buffer.extend(data)
+                        continue
+                    # 长历史回复通常是一整行 JSON，逐块追加，避免每次复制并重新扫描已有内容。
+                    buffer.extend(data[:boundary])
+                    lines = data[boundary + 1:].split(b'\n')
+                    buffers[direction] = bytearray(lines.pop())
+                    lines.insert(0, buffer)
                     for line in lines:
                         if detached.is_set():
                             break
