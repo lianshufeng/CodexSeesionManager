@@ -593,7 +593,7 @@ class ProxyWindow:
         self.auth_tree.heading("sourceType", text="来源")
         self.auth_tree.heading("loadStrategy", text="策略")
         self.auth_tree.heading("email", text="邮箱")
-        self.auth_tree.heading("firstTextDelay", text="首字延迟")
+        self.auth_tree.heading("firstTextDelay", text="延迟")
         self.auth_tree.heading("quotaRefreshTime", text="额度刷新时间")
         self.auth_tree.heading("quota", text="额度(5h/7d)")
         self.auth_tree.heading("planType", text="类型")
@@ -4196,7 +4196,7 @@ del "%~f0" >nul 2>nul
         if row is None:
             return PROXY_ACK_NO
         key = self._auth_cooldown.key(row)
-        self._set_first_text_delay(key, stamp, f"≥{FIRST_TEXT_TIMEOUT_SECONDS} 秒")
+        self._set_first_text_delay(key, stamp, "超时")
         seconds = self._auth_cooldown.hit(key)
         print(f"[AutoLoad] 首字超时: account_id={row.account_id} 冷却={seconds}秒", flush=True)
         with self._auto_load_lock:

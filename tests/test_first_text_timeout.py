@@ -293,7 +293,7 @@ class FirstTextProxyAcceptance(unittest.TestCase):
             self.assertEqual(upstream.used.get(timeout=1), ("/responses/slow", "Bearer token-a"))
             collect(lambda events: has(events, h2.events.StreamReset, 3), FIRST_TEXT_TIMEOUT_SECONDS + 4)
             self.assertEqual(window._auto_load_target_access_token, "token-b")
-            self.assertTrue(window._first_text_delays["account-a"][1].startswith("≥"))
+            self.assertEqual(window._first_text_delays["account-a"][1], "超时")
             self.assertGreater(window._auth_cooldown.remaining("account-a"), 50)
             self.assertEqual(window._auth_cooldown.remaining("account-b"), 0)
             send(5, "/responses/slow", "original-token")
