@@ -72,6 +72,15 @@ class MockResponses(BaseHTTPRequestHandler):
 
     def do_GET(self):
         token = self.headers.get("Authorization")
+        if self.path.startswith("/backend-api/wham/usage"):
+            self.server.used.put((self.path, token, self.headers.get("ChatGPT-Account-ID")))
+            body = b'{"rate_limit":{"primary_window":{"used_percent":20}}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.server.used.put((self.path, token))
         websocket_key = self.headers["Sec-WebSocket-Key"]
         accept = hashlib.sha1((websocket_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
@@ -507,6 +516,29 @@ class FirstTextProxyAcceptance(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 15)
             self.assertEqual(window._auth_cooldown.remaining("account-a"), 0)
 
+            window._set_auto_load_target("refresh-b", "token-b", "account-b")
+            new_turn = json.dumps({"thread_id": json.loads(ws_turn)["thread_id"], "turn_id": str(uuid4())})
+            new_request = json.dumps({"type": "response.create", "model": "test-model",
+                                      "client_metadata": {"x-codex-turn-metadata": new_turn}})
+            retry.send(new_request)
+            with self.assertRaises((websocket.WebSocketConnectionClosedException, ConnectionResetError)):
+                receive_websocket(retry, "response.completed", 3)
+            self.assertIn("旧 WebSocket 授权与负载目标不同", log_path.read_text(encoding="utf-8"))
+            reconnected = connect_websocket("/responses/ws", new_turn)
+            self.assertEqual(upstream.used.get(timeout=3), ("/responses/ws", "Bearer token-b"))
+            reconnected.send(new_request)
+            receive_websocket(reconnected, "response.completed", 3)
+
+            quota_path = "/backend-api/wham/usage?source=account-refresh"
+            h2_client.send_headers(21, [
+                (":method", "GET"), (":scheme", "https"), (":authority", origin), (":path", quota_path),
+                ("authorization", "Bearer token-c"), ("chatgpt-account-id", "account-c"),
+            ], end_stream=True)
+            peer.sendall(h2_client.data_to_send())
+            self.assertEqual(upstream.used.get(timeout=3), (quota_path, "Bearer token-c", "account-c"))
+            collect(lambda events: has(events, h2.events.StreamEnded, 21), 4)
+            self.assertEqual(window._get_auto_load_target_access_token(), "token-b")
+
             if codex:
                 window._auth_cooldown = AuthCooldownService()
                 window._set_auto_load_target("refresh-a", "token-a", "account-a")
@@ -644,6 +676,23 @@ class FirstTextEventAcceptance(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.addon._first_text_loop = asyncio.get_running_loop()
+
+    async def test_target_change_preserves_pending_websocket_round(self):
+        addon, flow = self.addon, self.flow
+        addon._close_http1_client = Mock(return_value=True)
+        started = time.monotonic()
+        thread_id = str(uuid4())
+
+        def request_for_new_turn():
+            metadata = json.dumps({"thread_id": thread_id, "turn_id": str(uuid4())})
+            return json.dumps({"type": "response.create",
+                               "client_metadata": {"x-codex-turn-metadata": metadata}})
+
+        addon._first_text_websocket_request(flow, request_for_new_turn(), started, "token-a")
+        self.assertFalse(addon._first_text_websocket_request(flow, request_for_new_turn(), started, "token-b"))
+        addon._close_http1_client.assert_not_called()
+        self.assertEqual(len(flow.metadata["first_text_ws_pending"]), 2)
+        addon._finish_first_text(flow.id)
 
     async def test_websocket_progress_without_created_supersedes_creation_deadline(self):
         addon, flow = self.addon, self.flow

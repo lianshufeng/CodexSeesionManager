@@ -493,6 +493,10 @@ class ProxyLoggerAddon:
         parts = path.split("?", 1)[0].rstrip("/").split("/")
         return len(parts) >= 3 and parts[-3] == "accounts" and bool(parts[-2]) and parts[-1] == "settings"
 
+    def _is_quota_request(self, flow: http.HTTPFlow) -> bool:
+        path = flow.request.path.split("?", 1)[0].rstrip("/").lower()
+        return path.endswith("/wham/usage") and getattr(flow.request, "method", "") == "GET"
+
     def _is_account_setup_request(self, flow: http.HTTPFlow) -> bool:
         path = str(getattr(flow.request, "path", "") or "").lower()
         route, _, query = path.partition("?")
@@ -706,7 +710,8 @@ class ProxyLoggerAddon:
             self._strip_codex_responses_lite_header(flow)
             self._rewrite_relay_http_model(flow, relay_model)
         selected_auth_replaced = False
-        if selected_token and not self._is_account_setup_request(flow):
+        quota_request = self._is_quota_request(flow)
+        if selected_token and not quota_request and not self._is_account_setup_request(flow):
             selected_auth_replaced = self._rewrite_auth_headers(
                 flow,
                 selected_token,
@@ -717,7 +722,9 @@ class ProxyLoggerAddon:
             metadata[_SELECTED_AUTH_METADATA_KEY] = selected_token if selected_auth_replaced else ""
         usage_token = selected_token if selected_auth_replaced else original_token
         flow.metadata["rate_limit_usage_token"] = usage_token
-        if usage_token:
+        if turn_retry and flow.request.method != "POST":
+            flow.metadata["ws_last_turn"] = turn_ids
+        if usage_token and not quota_request:
             self._report_access_token_used(usage_token, self._is_workspace_discovery(flow), turn_retry=turn_retry)
         self._upload_bytes += self._estimate_http_bytes(flow.request.headers, flow.request.raw_content)
         self._report_traffic()
@@ -763,13 +770,16 @@ class ProxyLoggerAddon:
         received_at = time.monotonic()
         self._mark_activity()
         self._track_flow(flow)
-        _selected_token, _selected_account_id, relay_model = self._get_selected_auth()
+        selected_token, _selected_account_id, relay_model = self._get_selected_auth()
         if relay_model and flow.websocket and flow.websocket.messages and flow.websocket.messages[-1].from_client:
             self._rewrite_relay_websocket_model(flow, relay_model)
         if flow.websocket and flow.websocket.messages:
             message = flow.websocket.messages[-1]
             if message.from_client:
-                self._first_text_websocket_request(flow, message.content, received_at)
+                if self._first_text_websocket_request(
+                    flow, message.content, received_at, selected_token if not relay_model else "",
+                ):
+                    message.drop()
             else:
                 try:
                     payload = json.loads(message.content)
@@ -834,7 +844,7 @@ class ProxyLoggerAddon:
         status = response.get("status")
         return status == "completed" or (event == "response.completed" and status is None)
 
-    def _first_text_websocket_request(self, flow, content, received_at):
+    def _first_text_websocket_request(self, flow, content, received_at, selected_token=""):
         if not self._should_use_selected_auth(flow):
             return
         try:
@@ -857,13 +867,22 @@ class ProxyLoggerAddon:
             flow.metadata["first_text_ws_overflow"] = True
             return
         sequence = flow.metadata.get("rate_limit_ws_sequence", 0) + 1
-        flow.metadata["rate_limit_ws_sequence"] = sequence
         item = WebSocketResponse(f"ws:{sequence}", request)
-        pending.append(item)
-        if item.generates and flow.metadata.get("rate_limit_usage_token"):
-            # 原连接可能由预热建立。同一轮用生成帧标记，换授权时匹配重连握手。
+        token = flow.metadata.get("rate_limit_usage_token")
+        if item.generates and token:
             turn_ids = self._codex_turn_ids(item.turn_metadata)
+            if (turn_ids and selected_token and token != selected_token
+                    and turn_ids != flow.metadata.get("ws_last_turn")
+                    and not pending and not flow.metadata.get("first_text_ws_overflow")
+                    and self._close_http1_client(flow)):
+                _log(f"旧 WebSocket 授权与负载目标不同，新轮次重连: flow={flow.id}")
+                return True
+            if turn_ids:
+                flow.metadata["ws_last_turn"] = turn_ids
+            # 原连接可能由预热建立。同一轮用生成帧标记，换授权时匹配重连握手。
             self._start_first_text(flow, item.key, received_at, request, len(content), turn_ids)
+        flow.metadata["rate_limit_ws_sequence"] = sequence
+        pending.append(item)
 
     def _observe_websocket_response(self, flow, payload, received_at):
         if not isinstance(payload, dict) or not isinstance(event := payload.get("type"), str):
@@ -1133,12 +1152,11 @@ class ProxyLoggerAddon:
                 item.generates and item.key != state.request_id for item in pending
             ):
                 return False
-        proxyserver = ctx.master.addons.get("proxyserver")
-        handler = proxyserver.connections.get(flow.client_conn.id)
-        if handler is None:
-            return False
         if state.request_id == "http" and flow.request.is_http2:
             if flow.metadata.get("first_text_http2_cancellable"):
+                proxyserver = ctx.master.addons.get("proxyserver")
+                if flow.client_conn.id not in proxyserver.connections:
+                    return False
                 if check_only:
                     return True
                 try:
@@ -1147,7 +1165,14 @@ class ProxyLoggerAddon:
                 except ValueError:
                     return False
             return False
+        return self._close_http1_client(flow, check_only=check_only)
+
+    def _close_http1_client(self, flow, *, check_only=False):
         if flow.request.http_version not in ("HTTP/1.0", "HTTP/1.1"):
+            return False
+        proxyserver = ctx.master.addons.get("proxyserver")
+        handler = proxyserver.connections.get(flow.client_conn.id)
+        if handler is None:
             return False
         transport = handler.transports.get(flow.client_conn)
         if transport is None or transport.writer is None or transport.writer.is_closing():
