@@ -61,6 +61,7 @@ class ObservationKind(StrEnum):
     DATA = "data"
     END = "end"
     MESSAGE_END = "message_end"
+    BARRIER = "barrier"
 
 
 class ResponseTokenSpeedService:
@@ -150,6 +151,9 @@ class ResponseTokenSpeedService:
     def message_end(self, key: str) -> None:
         self._submit((ObservationKind.MESSAGE_END, key, b"", "", time.monotonic()))
 
+    def after_observations(self, key, callback) -> bool:
+        return self._submit((ObservationKind.BARRIER, key, callback, "", time.monotonic()))
+
     def _submit(self, item) -> bool:
         try:
             self._queue.put_nowait(item)
@@ -194,7 +198,7 @@ class ResponseTokenSpeedService:
             return
         if isinstance(payload, dict):
             if self._payload_observer is not None:
-                self._payload_observer(state["key"], payload)
+                self._payload_observer(state["key"], payload, now)
             tag = payload.get("type") or payload.get("method") or "envelope"
             if isinstance(tag, str) and len(tag) <= 100 and all(c.isalnum() or c in "_./-" for c in tag):
                 label = "event:" + tag
@@ -211,6 +215,9 @@ class ResponseTokenSpeedService:
             self._buckets.append((bucket, change))
 
     def _handle(self, kind, key, raw, encoding, now) -> None:
+        if kind == ObservationKind.BARRIER:
+            raw()
+            return
         if kind == ObservationKind.ISSUE:
             self._mark_incomplete(raw)
             return

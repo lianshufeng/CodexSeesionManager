@@ -32,6 +32,8 @@ class ProxyControlMessage(StrEnum):
     USED = "USED"
     RATE_LIMIT = "RATE_LIMIT"
     RATE_LIMIT_MISS = "RATE_LIMIT_MISS"
+    FIRST_TEXT_DELAY = "FIRST_TEXT_DELAY"
+    FIRST_TEXT_TIMEOUT = "FIRST_TEXT_TIMEOUT"
     DISCOVERY = "DISCOVERY"
     RESELECT = "RESELECT"
     PINGPONG = "PINGPONG"
@@ -46,6 +48,7 @@ class ProxyControlMessage(StrEnum):
 PROXY_ACK_OK = "OK"
 PROXY_ACK_YES = "1"
 PROXY_ACK_NO = "0"
+FIRST_TEXT_TIMEOUT_SECONDS = 5
 
 
 class ResetCreditResult(StrEnum):

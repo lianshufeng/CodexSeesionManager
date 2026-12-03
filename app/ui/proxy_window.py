@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import json
+import math
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 import re
@@ -47,7 +48,7 @@ from app.services.low_price_account_service import (
 )
 from app.models import (CREDENTIAL_TYPE_CODEX_AUTH, CREDENTIAL_TYPE_RELAY_API, RelayConfig,
                         LoadStrategy, CloudSyncAction, ProxyKillReason, ResetCreditResult,
-                        ProxyControlMessage, PROXY_ACK_OK, PROXY_ACK_YES, PROXY_ACK_NO)
+                        ProxyControlMessage, PROXY_ACK_OK, PROXY_ACK_YES, PROXY_ACK_NO, FIRST_TEXT_TIMEOUT_SECONDS)
 from app.services.relay_config_service import RelayConfigService
 from app.services.codex_local_config_service import CodexLocalConfigService
 from app.services.packaged_app_launch_service import activate_packaged_app, packaged_app_id
@@ -111,6 +112,9 @@ class ProxyWindow:
         loaded_config = self.config_service.load()
         self._startup_auto_start_codex = loaded_config is not None and loaded_config.auto_start_codex
         self.auto_start_codex_var = tk.BooleanVar(value=self._startup_auto_start_codex)
+        self._first_text_timeout_enabled = loaded_config is not None and loaded_config.first_text_timeout
+        self.first_text_timeout_var = tk.BooleanVar(value=self._first_text_timeout_enabled)
+        self._first_text_delays: dict[str, tuple[float, str]] = {}
         auto_retry_enabled = loaded_config.auto_retry if loaded_config is not None else False
         self.codex_retry_service = CodexRetryService(port=remote_port, enabled=auto_retry_enabled)
         self._app_server_mqtt = AppServerMqttService()
@@ -434,6 +438,13 @@ class ProxyWindow:
         self._install_refresh_button.pack(side="right")
         ttk.Button(install_actions, text="结束进程", command=self.kill_codex_processes).pack(side="right", padx=(0, 8))
         ttk.Button(install_actions, text="远程服务", command=self._open_app_server_mqtt).pack(side="right", padx=(0, 8))
+        timeout_check = ttk.Checkbutton(install_actions, text="超时冷却", variable=self.first_text_timeout_var,
+                                        command=self._on_first_text_timeout_toggled)
+        timeout_check.pack(side="right", padx=(0, 8))
+        self._bind_widget_tooltip(timeout_check, (
+            f"响应创建后 {FIRST_TEXT_TIMEOUT_SECONDS} 秒内仍未收到首段文字时，当前账号进入冷却。"
+            "有可用备选账号时，先换号，再断开可单独结束的超时连接。"
+        ))
         ttk.Checkbutton(
             install_actions, text="自动启动 Codex", variable=self.auto_start_codex_var,
             command=self._persist_config,
@@ -569,7 +580,7 @@ class ProxyWindow:
             "sourceType",
             "loadStrategy",
             "email",
-            "tokenRefreshTime",
+            "firstTextDelay",
             "quotaRefreshTime",
             "quota",
             "planType",
@@ -582,7 +593,7 @@ class ProxyWindow:
         self.auth_tree.heading("sourceType", text="来源")
         self.auth_tree.heading("loadStrategy", text="策略")
         self.auth_tree.heading("email", text="邮箱")
-        self.auth_tree.heading("tokenRefreshTime", text="令牌刷新时间")
+        self.auth_tree.heading("firstTextDelay", text="首字延迟")
         self.auth_tree.heading("quotaRefreshTime", text="额度刷新时间")
         self.auth_tree.heading("quota", text="额度(5h/7d)")
         self.auth_tree.heading("planType", text="类型")
@@ -593,7 +604,7 @@ class ProxyWindow:
         self.auth_tree.column("sourceType", width=76, anchor="center", stretch=False)
         self.auth_tree.column("loadStrategy", width=58, anchor="center", stretch=False)
         self.auth_tree.column("email", width=170, anchor="w", stretch=True)
-        self.auth_tree.column("tokenRefreshTime", width=132, anchor="center", stretch=False)
+        self.auth_tree.column("firstTextDelay", width=132, anchor="center", stretch=False)
         self.auth_tree.column("quotaRefreshTime", width=132, anchor="center", stretch=False)
         self.auth_tree.column("quota", width=106, anchor="center", stretch=False)
         self.auth_tree.column("planType", width=54, anchor="center", stretch=False)
@@ -965,7 +976,7 @@ class ProxyWindow:
             self._set_auto_load_target("", "")
             self._clear_proxy_kill_pending()
 
-    def _recompute_auto_load_target(self) -> None:
+    def _recompute_auto_load_target(self, *, targeted_timeout: bool = False) -> None:
         if self._is_relay_active():
             self._set_auto_load_target("", "")
             self._clear_proxy_kill_pending()
@@ -1005,7 +1016,8 @@ class ProxyWindow:
                 f"[AutoLoad] 负载目标: account_id={row.account_id} refresh_token={row.refresh_token} quota={row.quota}",
                 flush=True,
             )
-        self._sync_proxy_kill_pending_with_target(row.access_token)
+        if not targeted_timeout:
+            self._sync_proxy_kill_pending_with_target(row.access_token)
         self.refresh_auth_files(update_status=False)
 
     def _set_auto_load_target(self, refresh_token: str, access_token: str, account_id: str = "") -> None:
@@ -1229,6 +1241,7 @@ class ProxyWindow:
                 auto_load=self.auto_load_var.get(),
                 auto_retry=self.auto_retry_var.get(),
                 auto_start_codex=self.auto_start_codex_var.get(),
+                first_text_timeout=self.first_text_timeout_var.get(),
                 quota_warmup=self.quota_warmup_var.get(),
                 quota_warmup_model=self.quota_warmup_model_var.get().strip() or DEFAULT_WARMUP_MODEL,
                 auto_reset_credit=self.auto_reset_credit_var.get(),
@@ -1950,6 +1963,8 @@ class ProxyWindow:
         self.use_upstream_proxy_var.set(loaded_config.use_upstream_proxy)
         self.auto_load_var.set(loaded_config.auto_load)
         self.auto_retry_var.set(loaded_config.auto_retry)
+        self._first_text_timeout_enabled = loaded_config.first_text_timeout
+        self.first_text_timeout_var.set(loaded_config.first_text_timeout)
         self.codex_retry_service.set_enabled(loaded_config.auto_retry)
         self.quota_recovery_service.set_enabled(loaded_config.auto_retry)
         self.quota_warmup_var.set(loaded_config.quota_warmup)
@@ -2044,6 +2059,7 @@ class ProxyWindow:
                 "credential_type": CREDENTIAL_TYPE_CODEX_AUTH,
                 "access_token": token,
                 "account_id": account_id,
+                "first_text_timeout": self._first_text_timeout_enabled,
             },
             ensure_ascii=False,
         )
@@ -2094,6 +2110,22 @@ class ProxyWindow:
                         parts = payload.split()
                         if len(parts) in (2, 4):
                             self._post_ui(lambda values=parts[1:]: self._on_auth_rate_limit(*values))
+                        continue
+                    parts = payload.split(maxsplit=3)
+                    if len(parts) >= 3 and parts[0] in (ProxyControlMessage.FIRST_TEXT_DELAY, ProxyControlMessage.FIRST_TEXT_TIMEOUT):
+                        try:
+                            stamp = float(parts[2])
+                            if parts[0] == ProxyControlMessage.FIRST_TEXT_DELAY and len(parts) == 4:
+                                delay = float(parts[3])
+                                self._post_ui(lambda token=parts[1], at=stamp, seconds=delay:
+                                              self._on_first_text_delay(token, at, seconds))
+                            elif parts[0] == ProxyControlMessage.FIRST_TEXT_TIMEOUT and len(parts) == 3:
+                                if not self._closing:
+                                    reply = conn.dup()
+                                    self._ui_queue.put(lambda token=parts[1], at=stamp, peer=reply:
+                                                       self._reply_first_text_timeout(peer, token, at))
+                        except (OSError, ValueError):
+                            pass
                         continue
                     if payload.startswith(ProxyControlMessage.RATE_LIMIT_MISS + " "):
                         parts = payload.split()
@@ -3593,7 +3625,7 @@ del "%~f0" >nul 2>nul
                     "Codex账号",
                     self._format_auth_load_strategy(row.load_strategy),
                     self._shorten_middle(row.email, 16, 11),
-                    self._format_last_refresh(row.last_refresh),
+                    self._first_text_delays.get(self._auth_cooldown.key(row), (0, ""))[1],
                     self._format_quota_refresh_countdown(row.quota_refresh_time_5h),
                     row.quota,
                     row.plan_type or "",
@@ -4127,6 +4159,55 @@ del "%~f0" >nul 2>nul
             if isinstance(row, AuthFileRow) and row.access_token == access_token:
                 self._auth_cooldown.miss(self._auth_cooldown.key(row))
                 break
+
+    def _on_first_text_timeout_toggled(self) -> None:
+        self._first_text_timeout_enabled = self.first_text_timeout_var.get()
+        self._persist_config()
+
+    def _set_first_text_delay(self, key, stamp, value):
+        if stamp < self._first_text_delays.get(key, (0, ""))[0]:
+            return
+        self._first_text_delays[key] = (stamp, value)
+        for item, row in self._auth_rows_by_item.items():
+            if isinstance(row, AuthFileRow) and self._auth_cooldown.key(row) == key:
+                self.auth_tree.set(item, "firstTextDelay", value)
+
+    def _on_first_text_delay(self, token, stamp, seconds):
+        if not math.isfinite(stamp) or not math.isfinite(seconds) or seconds < 0:
+            return
+        row = next((row for row in self._auth_rows_by_item.values()
+                    if isinstance(row, AuthFileRow) and row.access_token == token), None)
+        if row is not None:
+            self._set_first_text_delay(self._auth_cooldown.key(row), stamp, f"{seconds:.2f} 秒")
+
+    def _reply_first_text_timeout(self, peer, token, stamp):
+        with peer:
+            ack = self._on_first_text_timeout(token, stamp)
+            try:
+                peer.sendall((ack + "\n").encode("utf-8"))
+            except OSError:
+                pass
+
+    def _on_first_text_timeout(self, token, stamp):
+        if (not self._first_text_timeout_enabled or not math.isfinite(stamp)
+                or self._is_relay_active()):
+            return PROXY_ACK_NO
+        row = next((row for row in self.auth_sync_service.list_auth_rows() if row.access_token == token), None)
+        if row is None:
+            return PROXY_ACK_NO
+        key = self._auth_cooldown.key(row)
+        self._set_first_text_delay(key, stamp, f"≥{FIRST_TEXT_TIMEOUT_SECONDS} 秒")
+        seconds = self._auth_cooldown.hit(key)
+        print(f"[AutoLoad] 首字超时: account_id={row.account_id} 冷却={seconds}秒", flush=True)
+        with self._auto_load_lock:
+            if self._proxy_kill_pending_reason == ProxyKillReason.TOKEN_MISMATCH:
+                self._clear_proxy_kill_pending_locked()
+        self._recompute_auto_load_target(targeted_timeout=True)
+        for item, visible in self._auth_rows_by_item.items():
+            if isinstance(visible, AuthFileRow) and self._auth_cooldown.key(visible) == key:
+                self.auth_tree.set(item, "cooldown", self._format_auth_cooldown(visible))
+        target = self._get_auto_load_target_access_token()
+        return PROXY_ACK_YES if target and target != token else PROXY_ACK_OK
 
     def _on_auth_rate_limit(self, access_token, thread_id="", turn_id=""):
         rows = self.auth_sync_service.list_auth_rows()

@@ -199,7 +199,7 @@ class ProxyRateLimitAcceptance(unittest.TestCase):
         self.assertEqual(seconds, 3600)
 
     def test_websocket_uses_each_request_metadata_without_reusing_old_turn(self):
-        addon = ProxyLoggerAddon.__new__(ProxyLoggerAddon)
+        addon = ProxyLoggerAddon()
         addon._rate_limit_lock = threading.Lock()
         addon._mark_activity = addon._track_flow = Mock()
         addon._get_selected_auth = Mock(return_value=("", "", ""))
@@ -235,7 +235,7 @@ class ProxyRateLimitAcceptance(unittest.TestCase):
         addon._report_control_event.assert_called_once_with("RATE_LIMIT_MISS token-a")
 
     def test_http_limit_and_miss_are_reported_once_after_decoding(self):
-        addon = ProxyLoggerAddon.__new__(ProxyLoggerAddon)
+        addon = ProxyLoggerAddon()
         addon._rate_limit_lock = threading.Lock()
         addon._rate_limit_flows = {}
         addon._download_bytes = 0

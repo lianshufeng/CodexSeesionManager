@@ -1,0 +1,474 @@
+import asyncio
+import base64
+import contextlib
+import hashlib
+import json
+import os
+import queue
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zlib
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import h2.config
+import h2.connection
+import h2.events
+import websocket
+from wsproto.connection import Connection, ConnectionType
+from wsproto.events import CloseConnection, TextMessage
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+
+from app.models import CredentialType, FIRST_TEXT_TIMEOUT_SECONDS, PROXY_ACK_OK, ProxyKillReason
+from app.services.app_config_service import AppConfig, AppConfigService
+from app.services.auth_cooldown_service import AuthCooldownService
+from app.services.auth_sync_service import AuthFileRow
+from app.services.proxy_logger_addon import ProxyLoggerAddon
+from app.ui.proxy_window import ProxyWindow
+
+
+def event(kind, **values):
+    return ("data: " + json.dumps({"type": kind, **values}) + "\n\n").encode()
+
+
+def tls_server_context(directory):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.now(timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=1))
+            .not_valid_after(now + timedelta(hours=1)).sign(key, hashes.SHA256()))
+    pem = directory / "upstream.pem"
+    pem.write_bytes(cert.public_bytes(serialization.Encoding.PEM) + key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(pem)
+    return context
+
+
+class MockResponses(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_args):
+        pass
+
+    def handle(self):
+        with contextlib.suppress(ConnectionError):
+            super().handle()
+
+    def do_GET(self):
+        token = self.headers.get("Authorization")
+        self.server.used.put((self.path, token))
+        websocket_key = self.headers["Sec-WebSocket-Key"]
+        accept = hashlib.sha1((websocket_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", base64.b64encode(accept).decode())
+        self.end_headers()
+        connection = Connection(ConnectionType.SERVER)
+
+        def send(kind, **values):
+            self.connection.sendall(connection.send(TextMessage(data=json.dumps({"type": kind, **values}))))
+
+        for index in range(2):
+            while data := self.connection.recv(65536):
+                connection.receive_data(data)
+                messages = list(connection.events())
+                if any(isinstance(message, CloseConnection) for message in messages):
+                    return
+                if any(isinstance(message, TextMessage) for message in messages):
+                    break
+            else:
+                return
+            response_id = f"response-{index}"
+            send("response.created", response={"id": response_id})
+            if index == 1 and token == "Bearer token-a":
+                self.server.release.wait(FIRST_TEXT_TIMEOUT_SECONDS + 5)
+            send("response.output_text.delta", response_id=response_id, delta="ok")
+            send("response.completed", response={"id": response_id})
+
+    def do_POST(self):
+        token = self.headers.get("Authorization")
+        self.server.used.put((self.path, token))
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Content-Encoding", "gzip")
+        self.end_headers()
+
+        compressor = zlib.compressobj(wbits=31)
+
+        def chunk(data, flush=zlib.Z_SYNC_FLUSH):
+            compressed = compressor.compress(data) + compressor.flush(flush)
+            self.wfile.write(f"{len(compressed):x}\r\n".encode() + compressed + b"\r\n")
+            self.wfile.flush()
+
+        # 所有流都先发创建事件。测试释放正常流后，检查它能否在超时流被取消后完成。
+        with contextlib.suppress(OSError):
+            if self.path == "/v1/responses":
+                response = {"id": "resp-local", "status": "completed", "output": [], "usage": {
+                    "input_tokens": 1, "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 1, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 2,
+                }}
+                item = {"type": "message", "role": "assistant", "id": "msg-local", "status": "completed",
+                        "content": [{"type": "output_text", "text": "OK", "annotations": []}]}
+                chunk(event("response.created", response={"id": "resp-local"}))
+                if token == "Bearer token-a":
+                    self.server.release.wait(FIRST_TEXT_TIMEOUT_SECONDS + 5)
+                chunk(event("response.output_item.added", item=item)
+                      + event("response.output_text.delta", delta="OK", item_id="msg-local")
+                      + event("response.output_item.done", item=item)
+                      + event("response.completed", response=response), zlib.Z_FINISH)
+                self.wfile.write(b"0\r\n\r\n")
+                return
+            chunk(event("response.created"))
+            if self.path.endswith("/hold") or self.path.endswith("/slow") and token == "Bearer token-a":
+                self.server.release.wait(FIRST_TEXT_TIMEOUT_SECONDS + 5)
+            chunk(event("response.output_text.delta", delta="ok") + event("response.completed"), zlib.Z_FINISH)
+            self.wfile.write(b"0\r\n\r\n")
+
+
+class FirstTextProxyAcceptance(unittest.TestCase):
+    def test_isolated_proxy_switches_account_and_preserves_other_stream(self):
+        with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
+            directory = Path(temp)
+            upstream = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), MockResponses))
+            upstream.release = threading.Event()
+            upstream.used = queue.Queue()
+            upstream.socket = tls_server_context(directory).wrap_socket(upstream.socket, server_side=True)
+            threading.Thread(target=upstream.serve_forever, daemon=True).start()
+            stack.callback(upstream.shutdown)
+            stack.callback(upstream.release.set)
+            codex = os.environ.get("CODEX_FIRST_TEXT_TEST_CLI")
+            if codex:
+                cli_upstream = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), MockResponses))
+                cli_upstream.release = threading.Event()
+                cli_upstream.used = queue.Queue()
+                threading.Thread(target=cli_upstream.serve_forever, daemon=True).start()
+                stack.callback(cli_upstream.shutdown)
+                stack.callback(cli_upstream.release.set)
+                with socket.socket() as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    cli_port = listener.getsockname()[1]
+                codex_proxy_args = ["--mode", f"reverse:http://127.0.0.1:{cli_upstream.server_port}@{cli_port}"]
+            else:
+                codex_proxy_args = []
+
+            window = ProxyWindow.__new__(ProxyWindow)
+            window._closing = False
+            window._ui_queue = queue.Queue()
+            window._auto_load_lock = threading.Lock()
+            window._auto_load_control_stop = threading.Event()
+            window._auto_load_enabled = False
+            window._active_credential_type = CredentialType.CODEX_AUTH
+            window._auto_load_target_refresh_token = "refresh-a"
+            window._auto_load_target_access_token = "token-a"
+            window._auto_load_target_account_id = "account-a"
+            window._proxy_kill_pending_reason = ProxyKillReason.NONE
+            window._first_text_timeout_enabled = False
+            window._first_text_delays = {}
+            window._auth_rows_by_item = {}
+            window._auth_cooldown = AuthCooldownService()
+            rows = [AuthFileRow("account-a", "refresh-a", "", quota="90%, 90%", access_token="token-a"),
+                    AuthFileRow("account-b", "refresh-b", "", quota="50%, 50%", access_token="token-b")]
+            window.auth_sync_service = SimpleNamespace(list_auth_rows=lambda: rows)
+            window.quota_warmup_var = SimpleNamespace(get=lambda: False)
+            window.refresh_auth_files = Mock()
+            window._on_auto_load_access_token_used = Mock()
+            window._update_traffic_status = Mock()
+            window._sync_proxy_kill_pending_with_target = Mock()
+            window._consume_manual_proxy_kill_pending = Mock(return_value=False)
+            window._consume_proxy_kill_pending = Mock(return_value=False)
+            control_port = window._start_auto_load_control_server()
+            stack.callback(window._auto_load_control_socket.close)
+            stack.callback(window._auto_load_control_stop.set)
+
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                proxy_port = listener.getsockname()[1]
+            log_path = directory / "proxy.log"
+            log = stack.enter_context(log_path.open("wb"))
+            root = Path(__file__).resolve().parents[1]
+            proc = subprocess.Popen(
+                [sys.executable, "-X", "utf8", "-B", str(root / "mitmdump_entry.py"),
+                 "--listen-host", "127.0.0.1", "--listen-port", str(proxy_port), "--mode", "regular", "--ssl-insecure",
+                 "--set", "connection_strategy=lazy", "--set", "upstream_cert=false",
+                 "--set", f"confdir={directory / 'mitm'}", "-s", str(root / "app/services/proxy_logger_addon.py"),
+                 *codex_proxy_args],
+                cwd=root, stdout=log, stderr=subprocess.STDOUT,
+                env={**os.environ, "AUTOLOAD_CONTROL_PORT": str(control_port),
+                     "CODEX_TOKEN_LEDGER_PATH": str(directory / "ledger.sqlite3")},
+            )
+
+            def stop_proxy():
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.wait(timeout=10)
+
+            stack.callback(stop_proxy)
+            deadline = time.monotonic() + 12
+            while True:
+                try:
+                    client = socket.create_connection(("127.0.0.1", proxy_port), timeout=1)
+                    break
+                except OSError:
+                    if proc.poll() is not None or time.monotonic() > deadline:
+                        self.fail(log_path.read_text(encoding="utf-8", errors="replace"))
+                    time.sleep(0.1)
+            stack.enter_context(client)
+            origin = f"127.0.0.1:{upstream.server_port}"
+            client.sendall(f"CONNECT {origin} HTTP/1.1\r\nHost: {origin}\r\n\r\n".encode())
+            response = bytearray()
+            while not response.endswith(b"\r\n\r\n"):
+                byte = client.recv(1)
+                self.assertTrue(byte)
+                response.extend(byte)
+            self.assertIn(b" 200 ", response)
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            tls.check_hostname = False
+            tls.verify_mode = ssl.CERT_NONE
+            tls.set_alpn_protocols(["h2"])
+            peer = stack.enter_context(tls.wrap_socket(client, server_hostname="localhost"))
+            self.assertEqual(peer.selected_alpn_protocol(), "h2")
+            peer.settimeout(0.1)
+            h2_client = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True))
+            h2_client.initiate_connection()
+            peer.sendall(h2_client.data_to_send())
+
+            def send(stream_id, path, token):
+                h2_client.send_headers(stream_id, [
+                    (":method", "POST"), (":scheme", "https"), (":authority", origin),
+                    (":path", path), ("authorization", "Bearer " + token),
+                ], end_stream=True)
+                peer.sendall(h2_client.data_to_send())
+
+            def collect(predicate, timeout):
+                received = []
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    while not window._ui_queue.empty():
+                        window._ui_queue.get_nowait()()
+                    try:
+                        data = peer.recv(65536)
+                    except TimeoutError:
+                        continue
+                    self.assertTrue(data, "代理关闭了整条 HTTP/2 连接")
+                    for received_event in h2_client.receive_data(data):
+                        received.append(received_event)
+                        if isinstance(received_event, h2.events.DataReceived):
+                            h2_client.acknowledge_received_data(received_event.flow_controlled_length,
+                                                                received_event.stream_id)
+                    outgoing = h2_client.data_to_send()
+                    if outgoing:
+                        peer.sendall(outgoing)
+                    if predicate(received):
+                        return received
+                self.fail(f"未收到预期的 HTTP/2 事件。{received!r}\n{log_path.read_text(encoding='utf-8', errors='replace')}")
+
+            def has(events, kind, stream_id):
+                return any(isinstance(entry, kind) and getattr(entry, "stream_id", None) == stream_id
+                           for entry in events)
+
+            send(1, "/responses/hold", "token-b")
+            collect(lambda events: has(events, h2.events.DataReceived, 1), 5)
+            self.assertEqual(upstream.used.get(timeout=1), ("/responses/hold", "Bearer token-b"))
+            window._auto_load_enabled = True
+            window._first_text_timeout_enabled = True
+            send(3, "/responses/slow", "original-token")
+            collect(lambda events: has(events, h2.events.DataReceived, 3), 5)
+            self.assertEqual(upstream.used.get(timeout=1), ("/responses/slow", "Bearer token-a"))
+            collect(lambda events: has(events, h2.events.StreamReset, 3), FIRST_TEXT_TIMEOUT_SECONDS + 4)
+            self.assertEqual(window._auto_load_target_access_token, "token-b")
+            self.assertTrue(window._first_text_delays["account-a"][1].startswith("≥"))
+            self.assertGreater(window._auth_cooldown.remaining("account-a"), 50)
+            self.assertEqual(window._auth_cooldown.remaining("account-b"), 0)
+            send(5, "/responses/slow", "original-token")
+            collect(lambda events: has(events, h2.events.StreamEnded, 5), 5)
+            self.assertEqual(upstream.used.get(timeout=1), ("/responses/slow", "Bearer token-b"))
+            upstream.release.set()
+            collect(lambda events: has(events, h2.events.StreamEnded, 1), 5)
+
+            upstream.release.clear()
+            window._auth_cooldown = AuthCooldownService()
+            window._set_auto_load_target("refresh-a", "token-a", "account-a")
+            ws_options = {
+                "http_proxy_host": "127.0.0.1", "http_proxy_port": proxy_port,
+                "http_no_proxy": ["nevermatch.invalid"], "timeout": 3,
+                "sslopt": {"cert_reqs": ssl.CERT_NONE, "check_hostname": False},
+                "header": ["Authorization: Bearer original-token"],
+            }
+
+            def connect_websocket():
+                ws = websocket.create_connection(f"wss://{origin}/responses/ws", **ws_options)
+                stack.callback(ws.shutdown)
+                ws.settimeout(0.1)
+                return ws
+
+            def receive_websocket(ws, terminal, timeout):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    while not window._ui_queue.empty():
+                        window._ui_queue.get_nowait()()
+                    try:
+                        if json.loads(ws.recv()).get("type") == terminal:
+                            return
+                    except websocket.WebSocketTimeoutException:
+                        continue
+                self.fail(f"未收到 WebSocket 事件 {terminal}。\n{log_path.read_text(encoding='utf-8', errors='replace')}")
+
+            ws = connect_websocket()
+            self.assertEqual(upstream.used.get(timeout=1), ("/responses/ws", "Bearer token-a"))
+            ws.send('{"type":"response.create"}')
+            receive_websocket(ws, "response.completed", 3)
+            ws.send('{"type":"response.create"}')
+            with self.assertRaises(websocket.WebSocketConnectionClosedException):
+                receive_websocket(ws, "response.completed", FIRST_TEXT_TIMEOUT_SECONDS + 4)
+            self.assertEqual(window._auto_load_target_access_token, "token-b")
+            self.assertEqual(window._auth_cooldown.remaining("account-b"), 0)
+            ws = connect_websocket()
+            self.assertEqual(upstream.used.get(timeout=1), ("/responses/ws", "Bearer token-b"))
+            ws.send('{"type":"response.create"}')
+            receive_websocket(ws, "response.completed", 3)
+
+            if codex:
+                window._auth_cooldown = AuthCooldownService()
+                window._set_auto_load_target("refresh-a", "token-a", "account-a")
+                codex_home = directory / "codex-home"
+                codex_home.mkdir()
+                (codex_home / "config.toml").write_text(
+                    'model_provider = "local_test"\nmodel = "gpt-6.2-sol"\n'
+                    'model_reasoning_effort = "low"\n[model_providers.local_test]\n'
+                    f'name = "Local test"\nbase_url = "http://127.0.0.1:{cli_port}/v1"\n'
+                    'env_key = "CODEX_TEST_LOCAL_KEY"\nwire_api = "responses"\n'
+                    'request_max_retries = 0\nstream_max_retries = 2\nsupports_websockets = false\n',
+                    encoding="utf-8",
+                )
+                output_path = directory / "codex-output.log"
+                with output_path.open("wb") as output:
+                    cli = subprocess.Popen(
+                        [codex, "exec", "--ephemeral", "--skip-git-repo-check", "--json", "Reply with OK."],
+                        cwd=directory, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                        env={**os.environ, "CODEX_HOME": str(codex_home),
+                             "CODEX_TEST_LOCAL_KEY": "original-token", "NO_PROXY": "127.0.0.1,localhost"},
+                    )
+                    try:
+                        deadline = time.monotonic() + 25
+                        while cli.poll() is None and time.monotonic() < deadline:
+                            while not window._ui_queue.empty():
+                                window._ui_queue.get_nowait()()
+                            time.sleep(0.05)
+                    finally:
+                        if cli.poll() is None:
+                            cli.terminate()
+                        cli.wait(timeout=5)
+                cli_output = output_path.read_text(encoding="utf-8", errors="replace")
+                self.assertEqual(cli.returncode, 0, cli_output)
+                self.assertIn('"type":"turn.completed"', cli_output)
+                self.assertEqual(list(cli_upstream.used.queue),
+                                 [("/v1/responses", "Bearer token-a"), ("/v1/responses", "Bearer token-b")])
+
+    def test_config_defaults_off_and_persists_toggle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "config.json"
+            path.write_text("{}", encoding="utf-8")
+            config = AppConfigService(path)
+            self.assertFalse(config.load().first_text_timeout)
+            config.save(AppConfig(first_text_timeout=True))
+            self.assertTrue(config.load().first_text_timeout)
+
+    def test_no_backup_cools_once_without_authorizing_disconnect(self):
+        window = ProxyWindow.__new__(ProxyWindow)
+        window._first_text_timeout_enabled = True
+        window._first_text_delays = {}
+        window._auth_rows_by_item = {}
+        window._auto_load_lock = threading.Lock()
+        window._auto_load_enabled = True
+        window._active_credential_type = CredentialType.CODEX_AUTH
+        window._proxy_kill_pending_reason = ProxyKillReason.NONE
+        window._auto_load_target_refresh_token = "refresh-a"
+        window._auto_load_target_access_token = "token-a"
+        window._auto_load_target_account_id = "account-a"
+        window._auth_cooldown = AuthCooldownService(clock=lambda: 0)
+        row = AuthFileRow("account-a", "refresh-a", "", quota="90%, 90%", access_token="token-a")
+        window.auth_sync_service = SimpleNamespace(list_auth_rows=lambda: [row])
+        window.refresh_auth_files = Mock()
+        window._clear_proxy_kill_pending = Mock()
+        self.assertEqual(window._on_first_text_timeout("token-a", 1), PROXY_ACK_OK)
+        self.assertEqual(window._auth_cooldown.remaining("account-a"), 60)
+        self.assertEqual(window._get_auto_load_target_access_token(), "")
+        self.assertEqual(window._on_first_text_timeout("token-a", 2), PROXY_ACK_OK)
+        self.assertEqual(window._auth_cooldown.remaining("account-a"), 240)
+
+
+class FirstTextEventAcceptance(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.addon = ProxyLoggerAddon()
+        self.addon._report_first_text_delay = AsyncMock()
+        self.flow = SimpleNamespace(id="sse", request=SimpleNamespace(path="/responses"),
+                                    metadata={"rate_limit_usage_token": "token-a"}, live=True)
+
+    async def asyncSetUp(self):
+        self.addon._first_text_loop = asyncio.get_running_loop()
+
+    async def test_sse_disabled_records_real_delay_without_cooling(self):
+        addon, flow = self.addon, self.flow
+        addon._observe_first_text(flow, {"type": "response.created"}, 10, "http")
+        addon._observe_first_text(flow, {"type": "response.output_text.delta", "delta": "ok"}, 17, "http")
+        await asyncio.sleep(0)
+        addon._report_first_text_delay.assert_awaited_once_with("token-a", 10, 7)
+        self.assertFalse(addon._first_text_samples)
+
+    async def test_terminal_or_tool_before_deadline_disarms_timeout(self):
+        addon, flow = self.addon, self.flow
+        addon._first_text_timeout_enabled = True
+        addon._apply_first_text_timeout = AsyncMock()
+        started = time.monotonic()
+        for stop_event in ({"type": "response.cancelled"},
+                           {"type": "response.output_item.added", "item": {"type": "function_call"}}):
+            flow.metadata.pop("first_text_started", None)
+            addon._observe_first_text(flow, {"type": "response.created"}, started, "http")
+            key = (flow.id, "http")
+            state = addon._first_text_samples[key]
+            addon._observe_first_text(flow, stop_event, started + 1, "http")
+            addon._expire_first_text(flow, key, state)
+            addon._finish_first_text(*key)
+        await asyncio.sleep(0)
+        addon._apply_first_text_timeout.assert_not_awaited()
+
+    async def test_late_first_text_and_timer_count_only_one_hit(self):
+        addon, flow = self.addon, self.flow
+        addon._first_text_timeout_enabled = True
+        addon._send_control_message = Mock(return_value=PROXY_ACK_OK)
+        addon._report_control_event = Mock()
+        started = time.monotonic()
+        addon._observe_first_text(flow, {"type": "response.created"}, started, "http")
+        key = (flow.id, "http")
+        state = addon._first_text_samples[key]
+        addon._observe_first_text(flow, {"type": "response.output_text.delta", "delta": "ok"},
+                                  started + FIRST_TEXT_TIMEOUT_SECONDS, "http")
+        addon._expire_first_text(flow, key, state)
+        addon._report_rate_limit_result(flow, "http", limited=False)
+        await asyncio.wait_for(asyncio.gather(*(
+            task for task in asyncio.all_tasks() if task is not asyncio.current_task()
+        )), 2)
+        addon._send_control_message.assert_called_once()
+        addon._report_control_event.assert_not_called()
+        self.assertEqual(list(flow.metadata["rate_limit_reported"]), ["http"])
+
+
+if __name__ == "__main__":
+    unittest.main()
