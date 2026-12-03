@@ -4208,6 +4208,10 @@ del "%~f0" >nul 2>nul
         seconds = self._auth_cooldown.hit_timeout(key, started_at)
         if seconds is None:
             print(f"[AutoLoad] {reason}: account_id={row.account_id} 已计入该轮冷却", flush=True)
+            # 同一轮冷却只加罚一次，仍允许代理结束另一条已超时且可独立关闭的连接。
+            target = self._get_auto_load_target_access_token()
+            if self._auth_cooldown.remaining(key) and target and target != token:
+                return PROXY_ACK_YES
             return PROXY_ACK_OK
         self._set_first_text_delay(key, stamp, "超时")
         print(f"[AutoLoad] {reason}: account_id={row.account_id} 冷却={seconds}秒", flush=True)
