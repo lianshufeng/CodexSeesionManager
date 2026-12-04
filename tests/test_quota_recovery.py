@@ -104,7 +104,7 @@ class QuotaRecoveryAcceptance(unittest.TestCase):
         reply.set_result({"result": {"data": [failed_turn()["params"]["turn"]]}})
         self.correct.assert_not_called()
 
-    def test_load_switch_recovers_two_stalled_turns_on_the_same_thread(self):
+    def test_load_switch_tracks_failed_accounts_across_turns_and_stops_at_limit(self):
         callbacks = deque()
         calls = []
         state = {}
@@ -118,12 +118,20 @@ class QuotaRecoveryAcceptance(unittest.TestCase):
             reply.set_result({"result": {"data": [dict(state)]}})
             return reply
 
-        for turn_id in ("turn-a", "turn-b", "turn-c"):
+        selected = []
+
+        def prepare(failed):
+            selected.append(next(account for account in "abcde" if account not in failed))
+            return True
+
+        for account in "abcde":
+            turn_id = f"turn-{account}"
             state.update(id=turn_id, status="inProgress")
             for _ in range(2):
                 self.service.recover_load_switch("thread-1", turn_id, request,
                                                  lambda _, cb: callbacks.append(cb), callbacks.append,
-                                                 lambda: True, stalled=True)
+                                                 lambda: True, stalled=True, failed_account=account,
+                                                 prepare_backup=prepare)
             while callbacks:
                 callbacks.popleft()()
         mutations = [call for call in calls if call[0] != "thread/turns/list"]
@@ -132,8 +140,30 @@ class QuotaRecoveryAcceptance(unittest.TestCase):
             ("turn/start", {"threadId": "thread-1", "input": []}),
             ("turn/interrupt", {"threadId": "thread-1", "turnId": "turn-b"}),
             ("turn/start", {"threadId": "thread-1", "input": []}),
+            ("turn/interrupt", {"threadId": "thread-1", "turnId": "turn-c"}),
+            ("turn/start", {"threadId": "thread-1", "input": []}),
+            ("turn/interrupt", {"threadId": "thread-1", "turnId": "turn-d"}),
+            ("turn/start", {"threadId": "thread-1", "input": []}),
         ])
+        self.assertEqual(selected, list("bcde"))
+        self.assertIn("上限", self.service._log.call_args.args[0])
         self.correct.assert_not_called()
+
+    def test_load_switch_confirms_progress_on_the_continued_turn(self):
+        callbacks = deque()
+        failed, started = Future(), Future()
+        failed.set_result({"result": {"data": [failed_turn(turn_id="old", code="rateLimitExceeded")["params"]["turn"]]}})
+        started.set_result({"result": {"turn": {"id": "resumed"}}})
+        request = Mock(side_effect=[failed, started])
+        self.service.recover_load_switch("thread-1", "old", request,
+                                         lambda _, cb: callbacks.append(cb), callbacks.append, lambda: True)
+        while callbacks:
+            callbacks.popleft()()
+        self.service.observe_model_progress("thread-1", "other", "aa123")
+        self.assertIn("thread-1", self.service._episodes)
+        self.service.observe_model_progress("thread-1", "resumed", "bb456")
+        self.assertNotIn("thread-1", self.service._episodes)
+        self.assertIn("实际账号 bb456", self.service._log.call_args.args[0])
 
     def test_load_switch_recovers_confirmed_rate_limit_and_ignores_unrelated_turn(self):
         callbacks = deque()

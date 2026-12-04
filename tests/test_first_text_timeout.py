@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from io import StringIO
 from uuid import uuid4
 
 import h2.config
@@ -129,7 +130,7 @@ class MockResponses(BaseHTTPRequestHandler):
         if self.path.endswith("/late-created") and token == "Bearer token-b":
             self.server.release.wait(FIRST_TEXT_TIMEOUT_SECONDS + 1)
         if self.path.endswith("/progress-stall") and token in ("Bearer token-a", "Bearer token-b"):
-            self.server.release.wait(35)
+            self.server.release.wait(55)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Transfer-Encoding", "chunked")
@@ -269,6 +270,7 @@ class FirstTextProxyAcceptance(unittest.TestCase):
             window._first_text_timeout_enabled = False
             window._first_text_delays = {}
             window._auth_rows_by_item = {}
+            window.quota_recovery_service = Mock()
             clock = [0]
             window._auth_cooldown = AuthCooldownService(clock=lambda: clock[0])
             rows = [AuthFileRow("account-a", "refresh-a", "", quota="90%, 90%", access_token="token-a"),
@@ -538,6 +540,27 @@ class FirstTextProxyAcceptance(unittest.TestCase):
             self.assertEqual(upstream.used.get(timeout=3), (quota_path, "Bearer token-c", "account-c"))
             collect(lambda events: has(events, h2.events.StreamEnded, 21), 4)
             self.assertEqual(window._get_auto_load_target_access_token(), "token-b")
+            window.quota_recovery_service.observe_model_progress.assert_any_call(
+                json.loads(ws_turn)["thread_id"], json.loads(ws_turn)["turn_id"],
+                hashlib.sha256(b"token-c").hexdigest()[:12],
+            )
+
+            window._set_auto_load_target("refresh-a", "token-a", "account-a")
+            window._set_first_text_delay("account-b", time.monotonic(), "0.40 秒", 0.4)
+            consecutive_turn = json.dumps({"thread_id": str(uuid4()), "turn_id": str(uuid4())})
+            for stream_id, account in ((23, "a"), (25, "b"), (27, "c")):
+                send(stream_id, "/responses/progress-stall", "original-token", consecutive_turn)
+                self.assertEqual(upstream.used.get(timeout=3), ("/responses/progress-stall", f"Bearer token-{account}"))
+                if account != "c":
+                    collect(lambda events: has(events, h2.events.StreamReset, stream_id), 40)
+                    window._set_auto_load_target("refresh-a", "token-a", "account-a")
+                else:
+                    received = collect(lambda events: has(events, h2.events.StreamEnded, stream_id), 4)
+                    body = b"".join(entry.data for entry in received if isinstance(entry, h2.events.DataReceived)
+                                    and entry.stream_id == stream_id)
+                    self.assertIn(b"response.output_text.delta", zlib.decompress(body, wbits=31))
+            for account in "abc":
+                self.assertEqual(window._auth_cooldown.remaining(f"account-{account}"), 0)
 
             if codex:
                 window._auth_cooldown = AuthCooldownService()
@@ -838,6 +861,59 @@ class FirstTextEventAcceptance(unittest.IsolatedAsyncioTestCase):
         addon._apply_first_text_timeout.assert_not_awaited()
         self.assertNotIn(key, addon._first_text_samples)
 
+    async def test_transport_trace_joins_retry_and_abort_without_logging_credentials(self):
+        addon, flow = self.addon, self.flow
+        addon._first_text_timeout_enabled = True
+        addon._disconnect_first_text = Mock(return_value=True)
+        addon._token_speed = Mock()
+        addon._track_flow = addon._cleanup_flows = Mock()
+        turn_ids = (str(uuid4()), str(uuid4()))
+        flow.client_conn = SimpleNamespace(id="shared-client")
+        flow.server_conn = SimpleNamespace(id="upstream-a")
+        flow.metadata["model_request_trace"] = ("http", turn_ids)
+        started = time.monotonic()
+        state = addon._start_first_text(flow, "http", started)
+        output = StringIO()
+        with contextlib.redirect_stdout(output):
+            addon._log_model_request(flow, "request", "http", turn_ids)
+            addon._first_text_deadline(flow, (flow.id, "http"), state, started, True)
+            flow.error = "server closed connection"
+            addon.error(flow)
+            retry = SimpleNamespace(id="retry", client_conn=flow.client_conn,
+                                    server_conn=SimpleNamespace(id="upstream-b"),
+                                    metadata={"rate_limit_usage_token": "token-b"})
+            addon._log_model_request(retry, "request", "http", turn_ids, route="backup")
+        lines = [line for line in output.getvalue().splitlines() if "模型请求链路:" in line]
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(all(f"turn={turn_ids[1]}" in line and "client_conn=shared-client" in line for line in lines))
+        self.assertIn("event=local_abort ", lines[1])
+        self.assertIn("reason=response_progress_deadline", lines[1])
+        self.assertIn("reason=server_closed_connection", lines[2])
+        self.assertIn("server_conn=upstream-b", lines[3])
+        self.assertIn(hashlib.sha256(b"token-b").hexdigest()[:12], lines[3])
+        self.assertNotIn("token-a", output.getvalue())
+        self.assertNotIn("token-b", output.getvalue())
+
+    async def test_progress_failover_stops_local_disconnects_when_no_backup_remains(self):
+        addon, flow = self.addon, self.flow
+        addon._first_text_timeout_enabled = True
+        addon._disconnect_first_text = Mock(return_value=True)
+        addon._send_control_message = Mock(return_value="{}")
+        addon._apply_first_text_timeout = AsyncMock()
+        started = time.monotonic()
+        state = addon._start_first_text(flow, "http", started, turn_ids=("thread", "turn"))
+        key = (flow.id, "http")
+        output = StringIO()
+        with contextlib.redirect_stdout(output):
+            addon._first_text_deadline(flow, key, state, started, True)
+            while addon._progress_switch_pending:
+                await asyncio.sleep(0.01)
+        addon._disconnect_first_text.assert_called_once_with(flow, state, check_only=True)
+        addon._apply_first_text_timeout.assert_not_awaited()
+        self.assertIn("reason=no_untried_account", output.getvalue())
+        self.assertIsNone(state.timer)
+        addon._finish_first_text(*key)
+
     async def test_progress_soft_deadline_keeps_shared_websocket_open(self):
         addon, flow = self.addon, self.flow
         addon._first_text_timeout_enabled = True
@@ -881,6 +957,23 @@ class FirstTextEventAcceptance(unittest.IsolatedAsyncioTestCase):
         addon._close_http1_client.assert_not_called()
         addon._report_control_event.assert_called_once_with(f"FIRST_TEXT_RECOVER token-a {thread_id} {turn_id}")
         self.assertIn((flow.id, "ws:2"), addon._first_text_samples)
+        addon._finish_first_text(flow.id)
+
+    async def test_recovery_progress_reports_actual_account_only_once(self):
+        addon, flow = self.addon, self.flow
+        addon._report_control_event = Mock()
+        started = time.monotonic()
+        thread_id, turn_id = str(uuid4()), str(uuid4())
+        addon._start_first_text(flow, "http", started, turn_ids=(thread_id, turn_id))
+        for _ in range(2):
+            addon._observe_first_text(flow, {"type": "response.function_call_arguments.delta", "delta": "{}"},
+                                      started, "http")
+        for _ in range(20):
+            if addon._report_control_event.called:
+                break
+            await asyncio.sleep(0.01)
+        account_label = hashlib.sha256(b"token-a").hexdigest()[:12]
+        addon._report_control_event.assert_called_once_with(f"MODEL_OUTPUT {thread_id} {turn_id} {account_label}")
         addon._finish_first_text(flow.id)
 
     async def test_progress_arrival_during_backup_lookup_preserves_request(self):

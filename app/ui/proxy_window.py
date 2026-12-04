@@ -450,7 +450,7 @@ class ProxyWindow:
             f"模型开始响应后，等待首段文字超过 {FIRST_TEXT_TIMEOUT_SECONDS} 秒时，当前账号进入冷却。"
             f"等待模型响应进度的期限在 {RESPONSE_PROGRESS_TIMEOUT_MIN_SECONDS} 到 "
             f"{RESPONSE_PROGRESS_TIMEOUT_MAX_SECONDS} 秒之间动态调整，样本不足时用 "
-            f"{RESPONSE_PROGRESS_TIMEOUT_SECONDS} 秒。达到期限后尝试单独断开该请求。"
+            f"{RESPONSE_PROGRESS_TIMEOUT_SECONDS} 秒。达到期限后可换用本轮尚未尝试的账号。"
             f"等待 {FIRST_TEXT_TIMEOUT_SECONDS} 秒仍无响应进度时，有近期出字正常的备选账号可提前换一次。"
             "有可用备选账号时，先换号，再断开可单独结束的超时连接。"
         ))
@@ -1002,7 +1002,7 @@ class ProxyWindow:
             self._set_auto_load_target("", "")
             self._clear_proxy_kill_pending()
 
-    def _recompute_auto_load_target(self, *, targeted_timeout: bool = False) -> None:
+    def _recompute_auto_load_target(self, *, targeted_timeout: bool = False, excluded_accounts=frozenset()) -> None:
         if self._is_relay_active():
             self._set_auto_load_target("", "")
             self._clear_proxy_kill_pending()
@@ -1015,6 +1015,10 @@ class ProxyWindow:
         rows = self.auth_sync_service.list_auth_rows()
         rows = [row for row in rows if not row.disabled and self._is_auto_load_quota_usable(row.quota)
                 and not self._auth_cooldown.remaining(self._auth_cooldown.key(row))]
+        if excluded_accounts:
+            rows = [row for row in rows if row.access_token and self._auth_cooldown.key(row) not in excluded_accounts]
+            if not rows:
+                return
         if not rows:
             self._set_auto_load_target("", "")
             self._clear_proxy_kill_pending()
@@ -1232,9 +1236,10 @@ class ProxyWindow:
         self.quota_recovery_service.set_enabled(self.auto_retry_var.get())
         self._persist_config()
 
-    @staticmethod
-    def _log_quota_recovery(message: str, thread_id: str) -> None:
+    def _log_quota_recovery(self, message: str, thread_id: str) -> None:
         print(f"[QuotaRecovery] {message} thread={thread_id}", flush=True)
+        if message.startswith(("自动恢复已停止", "自动恢复成功")):
+            self._post_ui(lambda: self._service_status_var.set(message))
 
     def _continue_after_quota_error(self, thread_id: str) -> None:
         future = self._app_server_mqtt.request(
@@ -2146,11 +2151,22 @@ class ProxyWindow:
                         if len(parts) == 4:
                             self._post_ui(lambda values=parts[1:]: self._recover_after_load_switch(*values, stalled=True))
                         continue
+                    if payload.startswith(ProxyControlMessage.MODEL_OUTPUT + " "):
+                        parts = payload.split()
+                        if len(parts) == 4:
+                            self._post_ui(lambda values=parts[1:]: self.quota_recovery_service.observe_model_progress(*values))
+                        continue
                     parts = payload.split(maxsplit=4)
-                    if len(parts) == 2 and parts[0] == ProxyControlMessage.RESPONSE_PROGRESS_BACKUP:
+                    if parts[0:1] == [ProxyControlMessage.RESPONSE_PROGRESS_BACKUP]:
+                        args = payload.split()[1:]
+                        if len(args) != 1 and not (
+                            3 <= len(args) <= 6 and args[1] in ("early", "hard")
+                            and all(re.fullmatch(r"[0-9a-f]{64}", value) for value in args[2:])
+                        ):
+                            continue
                         if not self._closing:
                             reply = conn.dup()
-                            self._ui_queue.put(lambda peer=reply, token=parts[1]: self._reply_progress_backup(peer, token))
+                            self._ui_queue.put(lambda peer=reply, values=args: self._reply_progress_backup(peer, *values))
                         continue
                     if len(parts) >= 3 and parts[0] in (ProxyControlMessage.FIRST_TEXT_DELAY, ProxyControlMessage.FIRST_TEXT_TIMEOUT):
                         try:
@@ -4224,16 +4240,16 @@ del "%~f0" >nul 2>nul
         if row is not None:
             self._set_first_text_delay(self._auth_cooldown.key(row), stamp, f"{seconds:.2f} 秒", seconds)
 
-    def _reply_progress_backup(self, peer, token):
+    def _reply_progress_backup(self, peer, token, phase="early", *failed):
         with peer:
-            row = self._find_progress_backup(token)
+            row = self._find_progress_backup(token, phase, failed)
             payload = {"access_token": row.access_token, "account_id": row.account_id} if row else {}
             try:
                 peer.sendall((json.dumps(payload) + "\n").encode("utf-8"))
             except OSError:
                 pass
 
-    def _find_progress_backup(self, token):
+    def _find_progress_backup(self, token, phase="early", failed=()):
         if not self._first_text_timeout_enabled or not self._get_auto_load_target_access_token():
             return None
         now = time.monotonic()
@@ -4246,14 +4262,18 @@ del "%~f0" >nul 2>nul
         for row in rows:
             key = self._auth_cooldown.key(row)
             if (key == source_key or not row.access_token or row.disabled
+                    or sha256((row.account_id or row.access_token).encode()).hexdigest() in failed
                     or not self._is_auto_load_quota_usable(row.quota) or self._auth_cooldown.remaining(key)):
                 continue
             stamp, _display, seconds = self._first_text_delays.get(key, (0, "", None))
-            if seconds is not None and seconds < FIRST_TEXT_TIMEOUT_SECONDS and 0 <= now - stamp <= 300:
-                candidates.append(row)
-        return max(candidates, key=lambda row: (
-            row.load_strategy == LoadStrategy.PRIORITY, self._quota_priority(row.quota), row.refresh_token,
+            recently_fast = seconds is not None and seconds < FIRST_TEXT_TIMEOUT_SECONDS and 0 <= now - stamp <= 300
+            if recently_fast or phase == "hard":
+                candidates.append((recently_fast, row))
+        best = max(candidates, key=lambda item: (
+            item[0], item[1].load_strategy == LoadStrategy.PRIORITY,
+            self._quota_priority(item[1].quota), item[1].refresh_token,
         ), default=None)
+        return best[1] if best else None
 
     def _reply_first_text_timeout(self, peer, token, stamp, phase, started_at):
         with peer:
@@ -4310,13 +4330,39 @@ del "%~f0" >nul 2>nul
             self._recover_after_load_switch(access_token, thread_id, turn_id, stalled=cause == "capacity")
 
     def _recover_after_load_switch(self, access_token, thread_id, turn_id, *, stalled=False):
+        rows = self.auth_sync_service.list_auth_rows()
+        source = next((row for row in rows if row.access_token == access_token), None)
+        if source is None:
+            self._log_quota_recovery(f"自动恢复已停止：无法确认原账号，轮次 {turn_id}", thread_id)
+            return
+        excluded = frozenset()
+
         def has_backup():
             target = self._get_auto_load_target_access_token()
-            return not self._closing and bool(target and target != access_token)
+            return not self._closing and any(
+                target == row.access_token and bool(target)
+                and self._auth_cooldown.key(row) not in excluded
+                and not self._auth_cooldown.remaining(self._auth_cooldown.key(row))
+                for row in rows
+            )
+
+        def prepare_backup(failed_accounts):
+            nonlocal excluded
+            excluded = failed_accounts
+            if not has_backup():
+                self._recompute_auto_load_target(targeted_timeout=True, excluded_accounts=excluded)
+            if not has_backup():
+                return False
+            target = self._get_auto_load_target_access_token()
+            self._log_quota_recovery(
+                f"轮次 {turn_id} 原账号 {sha256(access_token.encode()).hexdigest()[:12]}，"
+                f"备选账号 {sha256(target.encode()).hexdigest()[:12]}", thread_id,
+            )
+            return True
 
         self.quota_recovery_service.recover_load_switch(
             thread_id, turn_id, self._app_server_mqtt.request, self.root.after, self._post_ui,
-            has_backup, stalled=stalled,
+            has_backup, stalled=stalled, failed_account=self._auth_cooldown.key(source), prepare_backup=prepare_backup,
         )
 
     def _refresh_reset_credit_menu(self) -> None:
