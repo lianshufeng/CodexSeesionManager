@@ -860,6 +860,29 @@ class FirstTextEventAcceptance(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(state.timer.when() - started, 35, delta=0.1)
         addon._finish_first_text(flow.id)
 
+    async def test_shared_websocket_timeout_requests_recovery_for_exact_turn(self):
+        addon, flow = self.addon, self.flow
+        addon._first_text_timeout_enabled = True
+        addon._send_control_message = Mock(return_value="1")
+        addon._report_control_event = Mock()
+        addon._close_http1_client = Mock()
+        started = time.monotonic()
+        thread_id, turn_id = str(uuid4()), str(uuid4())
+        metadata = json.dumps({"thread_id": thread_id, "turn_id": turn_id})
+        addon._first_text_websocket_request(flow, json.dumps({"type": "response.create",
+            "client_metadata": {"x-codex-turn-metadata": metadata}}), started)
+        addon._first_text_websocket_request(flow, '{"type":"response.create"}', started)
+        key = (flow.id, "ws:1")
+        state = addon._first_text_samples[key]
+        state.created = started
+        state.timeout_phase = "text"
+        flow.metadata["first_text_pending"] = {"ws:1": None}
+        await addon._apply_first_text_timeout(flow, key, state)
+        addon._close_http1_client.assert_not_called()
+        addon._report_control_event.assert_called_once_with(f"FIRST_TEXT_RECOVER token-a {thread_id} {turn_id}")
+        self.assertIn((flow.id, "ws:2"), addon._first_text_samples)
+        addon._finish_first_text(flow.id)
+
     async def test_progress_arrival_during_backup_lookup_preserves_request(self):
         addon, flow = self.addon, self.flow
         addon._first_text_timeout_enabled = True

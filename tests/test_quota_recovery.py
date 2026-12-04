@@ -104,6 +104,86 @@ class QuotaRecoveryAcceptance(unittest.TestCase):
         reply.set_result({"result": {"data": [failed_turn()["params"]["turn"]]}})
         self.correct.assert_not_called()
 
+    def test_load_switch_recovers_two_stalled_turns_on_the_same_thread(self):
+        callbacks = deque()
+        calls = []
+        state = {}
+
+        def request(method, params, *, guard=None):
+            self.assertTrue(guard is None or guard())
+            calls.append((method, params))
+            reply = Future()
+            if method == "turn/interrupt":
+                state["status"] = "interrupted"
+            reply.set_result({"result": {"data": [dict(state)]}})
+            return reply
+
+        for turn_id in ("turn-a", "turn-b", "turn-c"):
+            state.update(id=turn_id, status="inProgress")
+            for _ in range(2):
+                self.service.recover_load_switch("thread-1", turn_id, request,
+                                                 lambda _, cb: callbacks.append(cb), callbacks.append,
+                                                 lambda: True, stalled=True)
+            while callbacks:
+                callbacks.popleft()()
+        mutations = [call for call in calls if call[0] != "thread/turns/list"]
+        self.assertEqual(mutations, [
+            ("turn/interrupt", {"threadId": "thread-1", "turnId": "turn-a"}),
+            ("turn/start", {"threadId": "thread-1", "input": []}),
+            ("turn/interrupt", {"threadId": "thread-1", "turnId": "turn-b"}),
+            ("turn/start", {"threadId": "thread-1", "input": []}),
+        ])
+        self.correct.assert_not_called()
+
+    def test_load_switch_recovers_confirmed_rate_limit_and_ignores_unrelated_turn(self):
+        callbacks = deque()
+        for latest_id, expected in (("turn-2", 1), ("turn-1", 0)):
+            reply = Future()
+            turn = failed_turn(turn_id=latest_id, code="rateLimitExceeded")["params"]["turn"]
+            reply.set_result({"result": {"data": [turn]}})
+            request = Mock(return_value=reply)
+            self.service.recover_load_switch("thread-1", "turn-2", request,
+                                             lambda _, cb: callbacks.append(cb), callbacks.append, lambda: True)
+            while callbacks:
+                callbacks.popleft()()
+            self.assertEqual(sum(call.args[0] == "turn/start" for call in request.call_args_list), expected)
+            self.assertFalse(any(call.args[0] == "turn/interrupt" for call in request.call_args_list))
+
+    def test_manual_input_invalidates_queued_load_switch_interrupt(self):
+        callbacks = deque()
+        interrupt = Future()
+        turn = Future()
+        turn.set_result({"result": {"data": [{"id": "turn-a", "status": "inProgress"}]}})
+        request = Mock(side_effect=[turn] * 4 + [interrupt])
+        self.service.recover_load_switch("thread-1", "turn-a", request,
+                                         lambda _, cb: callbacks.append(cb), callbacks.append,
+                                         lambda: True, stalled=True)
+        while callbacks:
+            callbacks.popleft()()
+        self.assertEqual(request.call_args.args[0], "turn/interrupt")
+        guard = request.call_args.kwargs["guard"]
+        self.assertTrue(guard())
+        self.service.observe({"method": "turn/start", "params": {"threadId": "thread-1"}}, "input")
+        self.assertFalse(guard())
+        interrupt.set_result({"result": {}})
+        while callbacks:
+            callbacks.popleft()()
+        self.assertEqual(request.call_count, 5)
+
+    def test_resumed_output_cancels_stall_recovery(self):
+        callbacks = deque()
+        request = Mock()
+        event = {"method": "item/agentMessage/delta", "params": {"threadId": "thread-1", "turnId": "turn-a"}}
+        self.assertFalse(self.service.accepts_protocol_event(event))
+        self.service.recover_load_switch("thread-1", "turn-a", request,
+                                         lambda _, cb: callbacks.append(cb), callbacks.append,
+                                         lambda: True, stalled=True)
+        self.assertTrue(self.service.accepts_protocol_event(event))
+        self.service.observe(event)
+        while callbacks:
+            callbacks.popleft()()
+        request.assert_not_called()
+
 
 class AppServerBridgeAcceptance(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

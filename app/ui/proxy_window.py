@@ -301,8 +301,8 @@ class ProxyWindow:
         )
         self.quota_recovery_service.set_enabled(auto_retry_enabled)
         self._app_server_mqtt.set_protocol_callback(
-            lambda message, direction: self._post_ui(
-                lambda: self.quota_recovery_service.observe(message, direction)))
+            self._observe_quota_recovery_protocol,
+        )
         self._last_install_rows_signature: tuple[tuple[str, str, str, str], ...] | None = None
         self._last_auth_rows_signature: tuple[
             tuple[bool, bool, bool, str, str, str, str, str, str, int], ...
@@ -1248,6 +1248,10 @@ class ProxyWindow:
 
         future.add_done_callback(report)
 
+    def _observe_quota_recovery_protocol(self, message, direction):
+        if self.quota_recovery_service.accepts_protocol_event(message):
+            self._post_ui(lambda: self.quota_recovery_service.observe(message, direction))
+
     def _persist_config(self) -> None:
         try:
             port = int(self.port_var.get().strip())
@@ -2136,6 +2140,11 @@ class ProxyWindow:
                         parts = payload.split()
                         if len(parts) in (2, 4):
                             self._post_ui(lambda values=parts[1:]: self._on_auth_rate_limit(*values))
+                        continue
+                    if payload.startswith(ProxyControlMessage.FIRST_TEXT_RECOVER + " "):
+                        parts = payload.split()
+                        if len(parts) == 4:
+                            self._post_ui(lambda values=parts[1:]: self._recover_after_load_switch(*values, stalled=True))
                         continue
                     parts = payload.split(maxsplit=4)
                     if len(parts) == 2 and parts[0] == ProxyControlMessage.RESPONSE_PROGRESS_BACKUP:
@@ -4298,6 +4307,17 @@ del "%~f0" >nul 2>nul
             self.quota_recovery_service.check_rate_limit(
                 thread_id, turn_id, self._app_server_mqtt.request, self.root.after, self._post_ui,
             )
+            self._recover_after_load_switch(access_token, thread_id, turn_id)
+
+    def _recover_after_load_switch(self, access_token, thread_id, turn_id, *, stalled=False):
+        def has_backup():
+            target = self._get_auto_load_target_access_token()
+            return not self._closing and bool(target and target != access_token)
+
+        self.quota_recovery_service.recover_load_switch(
+            thread_id, turn_id, self._app_server_mqtt.request, self.root.after, self._post_ui,
+            has_backup, stalled=stalled,
+        )
 
     def _refresh_reset_credit_menu(self) -> None:
         if self._auth_menu is None:

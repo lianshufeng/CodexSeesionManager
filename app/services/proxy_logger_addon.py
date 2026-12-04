@@ -1100,6 +1100,10 @@ class ProxyLoggerAddon:
                 disconnected = self._disconnect_first_text(flow, state)
                 _log(f"超时断连: flow={flow.id} request={state.request_id} "
                      f"phase={state.timeout_phase} disconnected={disconnected}")
+                if not disconnected and state.turn_ids:
+                    await asyncio.to_thread(self._report_control_event, " ".join((
+                        ProxyControlMessage.FIRST_TEXT_RECOVER, token, *state.turn_ids,
+                    )))
         else:
             state.expired = False
             if deferred is not None:

@@ -126,6 +126,7 @@ class AppServerMqttService:
     def _notify_protocol(self, message, direction) -> None:
         if self._protocol_callback is not None and message.get('method') in {
             'error', 'turn/started', 'turn/completed', 'turn/start', 'turn/steer', 'turn/interrupt',
+            'item/agentMessage/delta',
             'thread/archive', 'thread/delete', 'thread/closed', 'thread/archived', 'thread/deleted',
         }:
             self._protocol_callback(message, direction)
