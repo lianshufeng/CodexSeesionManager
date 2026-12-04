@@ -2466,7 +2466,7 @@ class ProxyWindow:
 
         if messagebox.askyesno(
             "发现新版本",
-            f"当前版本: {APP_VERSION}\n最新版本: {latest_tag}\n\n是否立即下载更新？",
+            f"当前版本: {APP_VERSION}\n最新版本: {latest_tag}\n\n是否立即更新并重启？\n下载完成后，程序将自动退出、安装更新并重新启动。",
         ):
             self._download_update(asset_name, asset_url)
         else:
@@ -2567,8 +2567,7 @@ class ProxyWindow:
             return
 
         self._update_status_var.set("更新包下载完成")
-        if messagebox.askyesno("更新下载完成", f"更新包已下载到：\n{download_path}\n\n是否立即安装并重启？"):
-            self._install_update(download_path)
+        self._install_update(download_path)
 
     def _install_update(self, download_path: Path) -> None:
         error = ""
@@ -2581,9 +2580,6 @@ class ProxyWindow:
 
         if error or script_path is None:
             messagebox.showerror("更新安装失败", error or "未能创建更新脚本。")
-            return
-
-        if not messagebox.askyesno("准备安装更新", "程序将退出，等待进程释放后自动覆盖安装并重新启动。\n\n是否继续？"):
             return
 
         try:
