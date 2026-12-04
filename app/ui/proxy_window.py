@@ -2138,7 +2138,7 @@ class ProxyWindow:
                         continue
                     if payload.startswith(ProxyControlMessage.RATE_LIMIT + " "):
                         parts = payload.split()
-                        if len(parts) in (2, 4):
+                        if len(parts) in (2, 4) or (len(parts) == 5 and parts[4] == "capacity"):
                             self._post_ui(lambda values=parts[1:]: self._on_auth_rate_limit(*values))
                         continue
                     if payload.startswith(ProxyControlMessage.FIRST_TEXT_RECOVER + " "):
@@ -4294,7 +4294,7 @@ del "%~f0" >nul 2>nul
         target = self._get_auto_load_target_access_token()
         return PROXY_ACK_YES if target and target != token else PROXY_ACK_OK
 
-    def _on_auth_rate_limit(self, access_token, thread_id="", turn_id=""):
+    def _on_auth_rate_limit(self, access_token, thread_id="", turn_id="", cause=""):
         rows = self.auth_sync_service.list_auth_rows()
         row = next((row for row in rows if row.access_token == access_token), None)
         if row is None:
@@ -4307,7 +4307,7 @@ del "%~f0" >nul 2>nul
             self.quota_recovery_service.check_rate_limit(
                 thread_id, turn_id, self._app_server_mqtt.request, self.root.after, self._post_ui,
             )
-            self._recover_after_load_switch(access_token, thread_id, turn_id)
+            self._recover_after_load_switch(access_token, thread_id, turn_id, stalled=cause == "capacity")
 
     def _recover_after_load_switch(self, access_token, thread_id, turn_id, *, stalled=False):
         def has_backup():

@@ -32,13 +32,13 @@ except ModuleNotFoundError as exc:
                         RESPONSE_PROGRESS_TIMEOUT_SECONDS, PROXY_ACK_OK, PROXY_ACK_YES)
 try:
     from app.services.response_token_speed_service import ResponseTokenSpeedService
-    from app.services.rate_limit_detector import is_rate_limit
+    from app.services.rate_limit_detector import is_model_capacity_error, is_rate_limit
     from app.services.response_activity_tracker import RESPONSE_TERMINAL_EVENTS
 except ModuleNotFoundError as exc:
     if exc.name != "app":
         raise
     from response_token_speed_service import ResponseTokenSpeedService
-    from rate_limit_detector import is_rate_limit
+    from rate_limit_detector import is_model_capacity_error, is_rate_limit
     from response_activity_tracker import RESPONSE_TERMINAL_EVENTS
 
 
@@ -1188,7 +1188,7 @@ class ProxyLoggerAddon:
     def _inspect_error_payload(self, flow, payload, request_id):
         if is_rate_limit(payload):
             _log("识别到限流或模型容量错误")
-            self._report_rate_limit_result(flow, request_id, limited=True)
+            self._report_rate_limit_result(flow, request_id, limited=True, capacity=is_model_capacity_error(payload))
         elif isinstance(payload, dict):
             response = payload.get("response")
             error = payload.get("error") or (response.get("error") if isinstance(response, dict) else None)
@@ -1207,7 +1207,7 @@ class ProxyLoggerAddon:
         except (ValueError, TypeError, KeyError, AttributeError):
             return ()
 
-    def _report_rate_limit_result(self, flow, request_id, *, limited):
+    def _report_rate_limit_result(self, flow, request_id, *, limited, capacity=False):
         token = flow.metadata.get("rate_limit_usage_token", "")
         if not token:
             return
@@ -1232,7 +1232,8 @@ class ProxyLoggerAddon:
                              if item.key == request_id), None)
                 if item is not None:
                     turn_ids = self._codex_turn_ids(item.turn_metadata)
-        self._report_control_event(" ".join((ProxyControlMessage.RATE_LIMIT, token, *turn_ids)))
+        suffix = ("capacity",) if turn_ids and capacity else ()
+        self._report_control_event(" ".join((ProxyControlMessage.RATE_LIMIT, token, *turn_ids, *suffix)))
 
     def websocket_start(self, flow: http.HTTPFlow) -> None:
         self._mark_activity()

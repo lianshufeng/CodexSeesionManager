@@ -538,6 +538,51 @@ class CorrectTrafficUiAcceptance(unittest.TestCase):
         window._update_correct_traffic_countdown(0)
         self.send.assert_called_once_with(thread_id)
 
+    def test_capacity_retry_backoff_recovers_only_the_stalled_turn(self):
+        thread_id, turn_id = str(uuid4()), str(uuid4())
+        window = self.window
+        status = "inProgress"
+        writes = []
+
+        def request(method, params, *, guard=None):
+            nonlocal status
+            self.assertEqual(params["threadId"], thread_id)
+            self.assertTrue(guard is None or guard())
+            if method == "turn/interrupt":
+                self.assertEqual(params["turnId"], turn_id)
+                status = "interrupted"
+            if method != "thread/turns/list":
+                writes.append(method)
+            reply = Future()
+            reply.set_result({"result": {"data": [{"id": turn_id, "status": status}]}})
+            return reply
+
+        window._app_server_mqtt = SimpleNamespace(request=request)
+        addon = ProxyLoggerAddon()
+        addon._get_selected_auth = Mock(return_value=("", "", ""))
+        addon._mark_activity = addon._track_flow = Mock()
+        addon._token_speed = Mock()
+        addon._report_control_event = lambda message: window._on_auth_rate_limit(*message.split()[1:])
+        flow = SimpleNamespace(
+            id="capacity-test", request=SimpleNamespace(path="/backend-api/codex/responses"),
+            websocket=SimpleNamespace(messages=[]), metadata={"rate_limit_usage_token": "token-a"},
+        )
+
+        def frame(payload, from_client):
+            flow.websocket.messages.append(SimpleNamespace(from_client=from_client, content=json.dumps(payload).encode()))
+            addon.websocket_message(flow)
+
+        frame({"type": "response.create", "client_metadata": {
+            "x-codex-turn-metadata": json.dumps({"thread_id": thread_id, "turn_id": turn_id}),
+        }}, True)
+        frame({"type": "error", "error": {"code": "server_is_overloaded"}}, False)
+        self.assertEqual(window._get_auto_load_target_access_token(), "token-b")
+        self.assertGreater(window._auth_cooldown.remaining("account-a"), 0)
+        window.root.after(5000, window.root.quit)
+        window.root.mainloop()
+        self.assertEqual(writes, ["turn/interrupt", "turn/start"])
+        self.assertFalse(window._manual_proxy_kill_pending)
+
     def test_resume_submits_empty_input_without_a_user_message(self):
         reply = Future()
         reply.set_result({"result": {"turn": {"id": "resumed-turn"}}})
