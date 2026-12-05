@@ -327,24 +327,27 @@ class ProxyRateLimitAcceptance(unittest.TestCase):
         receive({"type": "response.create", "client_metadata": {
             "x-codex-turn-metadata": json.dumps({"thread_id": thread_id, "turn_id": turn_id}),
         }}, True)
+        addon._report_control_event.reset_mock()
         receive(error, False)
         addon._report_control_event.assert_called_once_with(f"RATE_LIMIT token-a {thread_id} {turn_id}")
         receive({"type": "response.create"}, True)
         receive(error, False)
         addon._report_control_event.assert_called_with("RATE_LIMIT token-a")
 
-        addon._report_control_event.reset_mock()
         for terminal in (
             {"type": "response.failed", "response": {"status": "failed"}},
             {"type": "response.cancelled"},
             {"type": "response.done", "response": {"status": "incomplete"}},
         ):
             receive({"type": "response.create"}, True)
+            addon._report_control_event.reset_mock()
             receive(terminal, False)
+            addon._report_control_event.assert_not_called()
         receive({"type": "response.create", "generate": False}, True)
         receive({"type": "response.completed", "response": {"id": "warmup"}}, False)
         addon._report_control_event.assert_not_called()
         receive({"type": "response.create"}, True)
+        addon._report_control_event.reset_mock()
         receive({"type": "response.output_text.delta", "response_id": "ok"}, False)
         addon._report_control_event.assert_not_called()
         completed = {"type": "response.completed", "response": {"id": "ok"}}

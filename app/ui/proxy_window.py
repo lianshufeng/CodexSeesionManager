@@ -215,6 +215,7 @@ class ProxyWindow:
         self._auto_load_target_refresh_token = ""
         self._auto_load_target_access_token = ""
         self._auto_load_target_account_id = ""
+        self._last_model_refresh_token = ""
         self._last_used_access_token = ""
         self._proxy_kill_pending = False
         self._proxy_kill_pending_access_token = ""
@@ -940,6 +941,14 @@ class ProxyWindow:
                     )
         self._schedule_refresh_traffic()
 
+    def _on_model_auth_used(self, access_token: str) -> None:
+        if not self._auto_load_enabled or self._is_relay_active():
+            return
+        refresh_token = self.auth_sync_service.resolve_refresh_token_by_access_token(access_token)
+        if refresh_token != self._last_model_refresh_token:
+            self._last_model_refresh_token = refresh_token
+            self._schedule_refresh_traffic()
+
     def _on_proxy_traffic_update(self, up_bytes: int, down_bytes: int) -> None:
         try:
             self._post_ui(lambda: self._update_traffic_status(up_bytes, down_bytes))
@@ -961,6 +970,7 @@ class ProxyWindow:
         if enabled:
             self._recompute_auto_load_target()
             return
+        self._last_model_refresh_token = ""
         self._set_auto_load_target("", "")
         self._clear_proxy_kill_pending()
         self.refresh_auth_files(update_status=False)
@@ -999,6 +1009,7 @@ class ProxyWindow:
             self._configure_quota_warmup()
         if self._is_relay_active():
             self._token_speed_var.set(_IDLE_TOKEN_SPEED_TEXT)
+            self._last_model_refresh_token = ""
             self._set_auto_load_target("", "")
             self._clear_proxy_kill_pending()
 
@@ -2132,6 +2143,11 @@ class ProxyWindow:
                         payload = chunks.decode("utf-8", errors="strict").strip()
                     except socket.timeout:
                         payload = ""
+                    if payload.startswith(ProxyControlMessage.MODEL_AUTH_USED + " "):
+                        parts = payload.split()
+                        if len(parts) == 2:
+                            self._post_ui(lambda token=parts[1]: self._on_model_auth_used(token))
+                        continue
                     if payload.startswith(ProxyControlMessage.USED + " "):
                         parts = payload.split()
                         token = parts[1] if len(parts) >= 2 else ""
@@ -3720,7 +3736,7 @@ del "%~f0" >nul 2>nul
                 row.current,
                 row.disabled,
                 row.load_strategy,
-                row.refresh_token == load_refresh_token,
+                self._format_auth_load_mark(row, load_refresh_token),
                 row.account_id,
                 row.email,
                 row.note,
@@ -3885,8 +3901,11 @@ del "%~f0" >nul 2>nul
         return bool(percentages) and percentages[0] == 100 and all(value > 0 for value in percentages)
 
     def _format_auth_load_mark(self, row: AuthFileRow, load_refresh_token: str) -> str:
-        if row.refresh_token == load_refresh_token:
-            return "●"
+        if load_refresh_token:
+            if row.refresh_token == load_refresh_token:
+                return "●"
+            if row.refresh_token == self._last_model_refresh_token:
+                return "※"
         return ""
 
     def _format_auth_load_strategy(self, load_strategy: str) -> str:
@@ -4070,6 +4089,8 @@ del "%~f0" >nul 2>nul
             f"类型: {row.plan_type or ''}",
             f"负载策略: {self._format_auth_load_strategy(row.load_strategy)}",
         ]
+        if self._format_auth_load_mark(row, self._get_auto_load_target_refresh_token()) == "※":
+            lines.append("※ 最近一次模型请求实际使用此账号")
         lines.append(self._reset_credit_tooltip(row.refresh_token))
         lines.append("额度预热: " + self.quota_warmup_service.status_for(row))
         return "\n".join(lines)

@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from io import StringIO
 from uuid import uuid4
 
@@ -26,6 +26,7 @@ import h2.config
 import h2.connection
 import h2.events
 import websocket
+from mitmproxy import http
 from wsproto.connection import Connection, ConnectionType
 from wsproto.events import CloseConnection, TextMessage
 from cryptography import x509
@@ -34,10 +35,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 from app.models import (CredentialType, FIRST_TEXT_TIMEOUT_SECONDS, PROXY_ACK_NO, PROXY_ACK_OK,
-                        ProxyControlMessage, ProxyKillReason)
+                        QUOTA_WARMUP_ORIGINATOR, ProxyControlMessage, ProxyKillReason)
 from app.services.app_config_service import AppConfig, AppConfigService
 from app.services.auth_cooldown_service import AuthCooldownService
-from app.services.auth_sync_service import AuthFileRow
+from app.services.auth_sync_service import AuthFileRow, AuthSyncService
 from app.services.proxy_logger_addon import ProxyLoggerAddon
 from app.ui.proxy_window import ProxyWindow
 
@@ -172,6 +173,87 @@ class MockResponses(BaseHTTPRequestHandler):
 
 
 class FirstTextProxyAcceptance(unittest.TestCase):
+    def test_isolated_load_mark_follows_actual_model_auth(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            path = Path(directory)
+            rows = [AuthFileRow(f"account-{key}", f"refresh-{key}", "", access_token=f"token-{key}")
+                    for key in ("a", "b")]
+            for row in rows:
+                (path / f"{row.account_id}.json").write_text(json.dumps({"tokens": {
+                    "access_token": row.access_token, "refresh_token": row.refresh_token,
+                }}), encoding="utf-8")
+
+            window = ProxyWindow.__new__(ProxyWindow)
+            window._closing = False
+            window._ui_queue = queue.Queue()
+            window._auto_load_lock = threading.Lock()
+            window._auto_load_control_stop = threading.Event()
+            window._auto_load_enabled = True
+            window._active_credential_type = CredentialType.CODEX_AUTH
+            window._auto_load_target_refresh_token = "refresh-a"
+            window._auto_load_target_access_token = "token-a"
+            window._auto_load_target_account_id = "account-a"
+            window._proxy_kill_pending_reason = ProxyKillReason.NONE
+            window._first_text_timeout_enabled = False
+            window._last_model_refresh_token = ""
+            window._expected_retry_quota_drops = {}
+            window._traffic_refresh_pending = False
+            window.refresh_auth_files = Mock()
+            window._update_proxy_kill_pending_for_used_token = Mock()
+            window._on_proxy_traffic_update = Mock()
+            window.auth_sync_service = AuthSyncService(source_path=path / "current.json", target_dir=path)
+            port = window._start_auto_load_control_server()
+            stack.callback(window._auto_load_control_socket.close)
+            stack.callback(window._auto_load_control_stop.set)
+            stack.enter_context(patch.dict(os.environ, {"AUTOLOAD_CONTROL_PORT": str(port)}))
+            addon = ProxyLoggerAddon()
+            addon._start_first_text = Mock()
+
+            def send_http(payload, *, method="POST", route="/responses", headers=None):
+                request = http.Request.make(method, "https://localhost" + route, json.dumps(payload),
+                                            {"Authorization": "Bearer token-b", **(headers or {})})
+                flow = SimpleNamespace(id=str(uuid4()), request=request, metadata={})
+                addon.request(flow)
+                return flow
+
+            def marks():
+                # AUTH 回复前，控制服务已将之前收到的事件投递到 UI 队列。
+                addon._get_selected_auth()
+                while not window._ui_queue.empty():
+                    window._ui_queue.get_nowait()()
+                target = window._get_auto_load_target_refresh_token()
+                return tuple(window._format_auth_load_mark(row, target) for row in rows)
+
+            send_http({})
+            self.assertEqual(marks(), ("●", ""))
+
+            window._first_text_timeout_enabled = True
+            addon._take_progress_backup = Mock(return_value=("token-b", "account-b"))
+            turn = json.dumps({"thread_id": str(uuid4()), "turn_id": str(uuid4())})
+            retry = send_http({"stream": True}, headers={"x-codex-turn-metadata": turn})
+            self.assertEqual(retry.request.headers["Authorization"], "Bearer token-b")
+            self.assertEqual(marks(), ("●", "※"))
+            window.refresh_auth_files.assert_called()
+            traffic = {row.refresh_token: row.traffic for row in window.auth_sync_service.list_auth_rows()}
+            self.assertEqual(traffic, {"refresh-a": 1, "refresh-b": 1})
+            self.assertIn("refresh-b", window._expected_retry_quota_drops)
+
+            send_http({}, method="GET", route="/accounts/check")
+            send_http({}, method="GET", route="/wham/usage")
+            send_http({}, headers={"originator": QUOTA_WARMUP_ORIGINATOR})
+            send_http({"generate": False})
+            ws = send_http({}, method="GET", headers={"upgrade": "websocket"})
+            addon._first_text_websocket_request(ws, '{"type":"response.create","generate":false}', time.monotonic())
+            self.assertEqual(marks(), ("●", "※"))
+            addon._first_text_websocket_request(ws, '{"type":"response.create"}', time.monotonic())
+            self.assertEqual(marks(), ("●", ""))
+
+            window._set_auto_load_target("refresh-b", "token-b", "account-b")
+            send_http({})
+            self.assertEqual(marks(), ("", "●"))
+            addon._first_text_websocket_request(ws, '{"type":"response.create"}', time.monotonic(), "token-b")
+            self.assertEqual(marks(), ("※", "●"))
+
     def test_retry_quota_drop_is_exempt_once_and_ordinary_mismatches_are_detected(self):
         window = ProxyWindow.__new__(ProxyWindow)
         window._auto_load_lock = threading.Lock()
@@ -280,6 +362,7 @@ class FirstTextProxyAcceptance(unittest.TestCase):
             window.quota_warmup_var = SimpleNamespace(get=lambda: False)
             window.refresh_auth_files = Mock()
             window._on_auto_load_access_token_used = Mock()
+            window._on_model_auth_used = Mock()
             window._update_traffic_status = Mock()
             window._sync_proxy_kill_pending_with_target = Mock()
             window._consume_manual_proxy_kill_pending = Mock(return_value=False)
@@ -929,6 +1012,7 @@ class FirstTextEventAcceptance(unittest.IsolatedAsyncioTestCase):
         key = (flow.id, "ws:1")
         state = addon._first_text_samples[key]
         self.assertTrue(state.turn_ids)
+        addon._send_control_message.reset_mock()
         addon._first_text_deadline(flow, key, state, started)
         await asyncio.sleep(0)
         addon._send_control_message.assert_not_called()
@@ -948,6 +1032,7 @@ class FirstTextEventAcceptance(unittest.IsolatedAsyncioTestCase):
         addon._first_text_websocket_request(flow, json.dumps({"type": "response.create",
             "client_metadata": {"x-codex-turn-metadata": metadata}}), started)
         addon._first_text_websocket_request(flow, '{"type":"response.create"}', started)
+        addon._report_control_event.reset_mock()
         key = (flow.id, "ws:1")
         state = addon._first_text_samples[key]
         state.created = started

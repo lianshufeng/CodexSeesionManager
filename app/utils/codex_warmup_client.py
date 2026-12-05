@@ -11,6 +11,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from app.models import QUOTA_WARMUP_ORIGINATOR
 from app.version import APP_VERSION
 
 
@@ -28,7 +29,7 @@ class CodexWarmupClient:
 
     def __init__(self) -> None:
         # 采用官方 UA 的字段结构，使用管理器身份和真实系统信息。
-        self.originator = "codex_session_manager"
+        self.originator = QUOTA_WARMUP_ORIGINATOR
         value = (f"{self.originator}/{APP_VERSION} "
                  f"({platform.system()} {platform.version()}; {platform.machine()}) "
                  f"Python/{platform.python_version()}")

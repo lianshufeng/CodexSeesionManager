@@ -133,7 +133,7 @@ class AuthSyncService:
         if not token:
             return ""
 
-        refresh_token = self._resolve_refresh_token_by_access_token(token)
+        refresh_token = self.resolve_refresh_token_by_access_token(token)
         if not refresh_token:
             return ""
 
@@ -141,7 +141,7 @@ class AuthSyncService:
             self._traffic_by_refresh_token[refresh_token] = self._traffic_by_refresh_token.get(refresh_token, 0) + 1
         return refresh_token
 
-    def _resolve_refresh_token_by_access_token(self, access_token: str) -> str:
+    def resolve_refresh_token_by_access_token(self, access_token: str) -> str:
         with self._state_lock:
             refresh_token = self._access_token_to_refresh_token.get(access_token)
         if refresh_token:

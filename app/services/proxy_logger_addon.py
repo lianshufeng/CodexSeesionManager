@@ -23,13 +23,15 @@ from mitmproxy.proxy.layers.http._hooks import HttpRequestHook
 try:
     from app.models import (CredentialType, ProxyControlMessage, FIRST_TEXT_TIMEOUT_SECONDS,
                             RESPONSE_PROGRESS_TIMEOUT_MIN_SECONDS, RESPONSE_PROGRESS_TIMEOUT_MAX_SECONDS,
-                            RESPONSE_PROGRESS_TIMEOUT_SECONDS, PROXY_ACK_OK, PROXY_ACK_YES)
+                            RESPONSE_PROGRESS_TIMEOUT_SECONDS, PROXY_ACK_OK, PROXY_ACK_YES,
+                            QUOTA_WARMUP_ORIGINATOR)
 except ModuleNotFoundError as exc:
     if exc.name != "app":
         raise
     from models import (CredentialType, ProxyControlMessage, FIRST_TEXT_TIMEOUT_SECONDS,
                         RESPONSE_PROGRESS_TIMEOUT_MIN_SECONDS, RESPONSE_PROGRESS_TIMEOUT_MAX_SECONDS,
-                        RESPONSE_PROGRESS_TIMEOUT_SECONDS, PROXY_ACK_OK, PROXY_ACK_YES)
+                        RESPONSE_PROGRESS_TIMEOUT_SECONDS, PROXY_ACK_OK, PROXY_ACK_YES,
+                        QUOTA_WARMUP_ORIGINATOR)
 try:
     from app.services.response_token_speed_service import ResponseTokenSpeedService
     from app.services.rate_limit_detector import is_model_capacity_error, is_rate_limit
@@ -700,15 +702,18 @@ class ProxyLoggerAddon:
         original_token = self._extract_bearer_token(flow)
         selected_token, selected_account_id, relay_model = self._get_selected_auth()
         use_selected_auth = self._should_use_selected_auth(flow)
-        request = None
+        is_model_http = use_selected_auth and flow.request.method == "POST"
+        model_request = None
+        if is_model_http and not relay_model:
+            try:
+                model_request = json.loads(flow.request.get_text(strict=False) or "")
+            except ValueError:
+                pass
+        request = model_request if self._first_text_timeout_enabled else None
         turn_ids = ()
         turn_retry = False
         if self._first_text_timeout_enabled and use_selected_auth and not relay_model:
-            if flow.request.method == "POST":
-                try:
-                    request = json.loads(flow.request.get_text(strict=False) or "")
-                except ValueError:
-                    pass
+            if is_model_http:
                 if (isinstance(request, dict) and request.get("stream") is True
                         and not request.get("previous_response_id") and request.get("generate") is not False):
                     turn_ids = self._codex_turn_ids(flow.request.headers.get(_CODEX_TURN_METADATA_HEADER))
@@ -735,7 +740,6 @@ class ProxyLoggerAddon:
             metadata[_SELECTED_AUTH_METADATA_KEY] = selected_token if selected_auth_replaced else ""
         usage_token = selected_token if selected_auth_replaced else original_token
         flow.metadata["rate_limit_usage_token"] = usage_token
-        is_model_http = flow.request.method == "POST"
         is_model_upgrade = flow.request.headers.get("upgrade", "").lower() == "websocket"
         if use_selected_auth and (is_model_http or is_model_upgrade):
             request_id = "http" if is_model_http else "upgrade"
@@ -747,6 +751,9 @@ class ProxyLoggerAddon:
             flow.metadata["ws_last_turn"] = turn_ids
         if usage_token and not quota_request:
             self._report_access_token_used(usage_token, self._is_workspace_discovery(flow), turn_retry=turn_retry)
+        if (usage_token and isinstance(model_request, dict) and model_request.get("generate") is not False
+                and flow.request.headers.get("originator") != QUOTA_WARMUP_ORIGINATOR):
+            self._report_control_event(f"{ProxyControlMessage.MODEL_AUTH_USED} {usage_token}")
         self._upload_bytes += self._estimate_http_bytes(flow.request.headers, flow.request.raw_content)
         self._report_traffic()
         if usage_token and isinstance(request, dict) and request.get("stream") is True:
@@ -899,6 +906,7 @@ class ProxyLoggerAddon:
                 _log(f"旧 WebSocket 授权与负载目标不同，新轮次重连: flow={flow.id}")
                 self._log_model_request(flow, "local_abort", item.key, turn_ids, reason="stale_websocket")
                 return True
+            self._report_control_event(f"{ProxyControlMessage.MODEL_AUTH_USED} {token}")
             self._log_model_request(flow, "request", item.key, turn_ids)
             if turn_ids:
                 flow.metadata["ws_last_turn"] = turn_ids
