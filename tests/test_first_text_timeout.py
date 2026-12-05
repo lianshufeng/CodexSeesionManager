@@ -209,8 +209,8 @@ class FirstTextProxyAcceptance(unittest.TestCase):
             addon = ProxyLoggerAddon()
             addon._start_first_text = Mock()
 
-            def send_http(payload, *, method="POST", route="/responses", headers=None):
-                request = http.Request.make(method, "https://localhost" + route, json.dumps(payload),
+            def send_http(payload, *, method="POST", route="/responses", headers=None, host="localhost"):
+                request = http.Request.make(method, "https://" + host + route, json.dumps(payload),
                                             {"Authorization": "Bearer token-b", **(headers or {})})
                 flow = SimpleNamespace(id=str(uuid4()), request=request, metadata={})
                 addon.request(flow)
@@ -253,6 +253,23 @@ class FirstTextProxyAcceptance(unittest.TestCase):
             self.assertEqual(marks(), ("", "●"))
             addon._first_text_websocket_request(ws, '{"type":"response.create"}', time.monotonic(), "token-b")
             self.assertEqual(marks(), ("※", "●"))
+
+            window.auth_sync_service.set_auth_disabled("refresh-b", True)
+            disabled = send_http({})
+            self.assertEqual(disabled.response.status_code, 403)
+            (path / "current.json").write_bytes((path / "account-a.json").read_bytes())
+            window._auto_load_enabled = False
+            manual = send_http({}, host="chatgpt.com")
+            self.assertEqual(manual.request.headers["Authorization"], "Bearer token-a")
+            old = send_http({}, method="GET", host="chatgpt.com", headers={"upgrade": "websocket"})
+            old.metadata["rate_limit_usage_token"] = "stale-token"
+            addon._close_http1_client = Mock(return_value=True)
+            self.assertTrue(addon._first_text_websocket_request(
+                old, '{"type":"response.create"}', time.monotonic(), "token-a",
+            ))
+            addon._close_http1_client.assert_called_once_with(old)
+            external = send_http({}, headers={"Authorization": "Bearer external"})
+            self.assertEqual(external.request.headers["Authorization"], "Bearer external")
 
     def test_retry_quota_drop_is_exempt_once_and_ordinary_mismatches_are_detected(self):
         window = ProxyWindow.__new__(ProxyWindow)
@@ -358,7 +375,7 @@ class FirstTextProxyAcceptance(unittest.TestCase):
             rows = [AuthFileRow("account-a", "refresh-a", "", quota="90%, 90%", access_token="token-a"),
                     AuthFileRow("account-b", "refresh-b", "", quota="50%, 50%", access_token="token-b"),
                     AuthFileRow("account-c", "refresh-c", "", quota="10%, 10%", access_token="token-c")]
-            window.auth_sync_service = SimpleNamespace(list_auth_rows=lambda: rows)
+            window.auth_sync_service = SimpleNamespace(list_auth_rows=lambda: rows, get_current_access_auth=lambda: ("", ""))
             window.quota_warmup_var = SimpleNamespace(get=lambda: False)
             window.refresh_auth_files = Mock()
             window._on_auto_load_access_token_used = Mock()
@@ -682,14 +699,76 @@ class FirstTextProxyAcceptance(unittest.TestCase):
                 self.assertEqual(list(cli_upstream.used.queue),
                                  [("/v1/responses", "Bearer token-a"), ("/v1/responses", "Bearer token-b")])
 
+            window._set_auto_load_target("refresh-a", "token-a", "account-a")
+            disabled_ws = connect_websocket("/responses/disabled-account")
+            self.assertEqual(upstream.used.get(timeout=3), ("/responses/disabled-account", "Bearer token-a"))
+            rows[0].disabled = True
+            window._set_auto_load_target("refresh-b", "token-b", "account-b")
+            disabled_ws.send('{"type":"response.create"}')
+            with self.assertRaises((websocket.WebSocketConnectionClosedException, ConnectionResetError)):
+                receive_websocket(disabled_ws, "response.completed", 3)
+            reconnected = connect_websocket("/responses/disabled-account")
+            self.assertEqual(upstream.used.get(timeout=3), ("/responses/disabled-account", "Bearer token-b"))
+            reconnected.send('{"type":"response.create"}')
+            receive_websocket(reconnected, "response.completed", 3)
+
+            rows[0].disabled = False
+            window._set_auto_load_target("refresh-a", "token-a", "account-a")
+            upstream.release.clear()
+            slow = connect_websocket("/responses/disable-timeout")
+            self.assertEqual(upstream.used.get(timeout=3), ("/responses/disable-timeout", "Bearer token-a"))
+            slow.send('{"type":"response.create"}')
+            receive_websocket(slow, "response.completed", 3)
+            log_offset = len(log_path.read_text(encoding="utf-8"))
+            slow.send('{"type":"response.create"}')
+            receive_websocket(slow, "response.created", 3)
+            window.first_text_timeout_var = SimpleNamespace(get=lambda: False)
+            window._persist_config = Mock()
+            window._on_first_text_timeout_toggled()
+            self.assertFalse(upstream.release.wait(FIRST_TEXT_TIMEOUT_SECONDS + 0.3))
+            upstream.release.set()
+            receive_websocket(slow, "response.completed", 3)
+            self.assertEqual(window._auth_cooldown.remaining("account-a"), 0)
+            self.assertNotIn("模型请求超时", log_path.read_text(encoding="utf-8")[log_offset:])
+
+            window._round_robin = True
+            rows[2].disabled = True
+            rows[1].quota = "0%, 50%"
+            window._auth_cooldown.hit_timeout("account-a", time.monotonic())
+            thread = str(uuid4())
+            first_turn = json.dumps({"thread_id": thread, "turn_id": str(uuid4())})
+            first = connect_websocket("/responses/rotate", first_turn)
+            self.assertEqual(upstream.used.get(timeout=3), ("/responses/rotate", "Bearer token-a"))
+
+            def generate(ws, metadata):
+                ws.send(json.dumps({"type": "response.create", "client_metadata": {
+                    "x-codex-turn-metadata": metadata,
+                }}))
+
+            generate(first, first_turn)
+            receive_websocket(first, "response.completed", 3)
+            rows[1].quota = "50%, 50%"
+            second_turn = json.dumps({"thread_id": thread, "turn_id": str(uuid4())})
+            generate(first, second_turn)
+            with self.assertRaises((websocket.WebSocketConnectionClosedException, ConnectionResetError)):
+                receive_websocket(first, "response.completed", 3)
+            second = connect_websocket("/responses/rotate", second_turn)
+            self.assertEqual(upstream.used.get(timeout=3), ("/responses/rotate", "Bearer token-b"))
+            generate(second, second_turn)
+            receive_websocket(second, "response.completed", 3)
+            generate(second, second_turn)
+            receive_websocket(second, "response.completed", 3)
+
     def test_config_defaults_off_and_persists_toggle(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "config.json"
             path.write_text("{}", encoding="utf-8")
             config = AppConfigService(path)
             self.assertFalse(config.load().first_text_timeout)
-            config.save(AppConfig(first_text_timeout=True))
+            self.assertFalse(config.load().round_robin)
+            config.save(AppConfig(first_text_timeout=True, round_robin=True))
             self.assertTrue(config.load().first_text_timeout)
+            self.assertTrue(config.load().round_robin)
 
     def test_no_backup_cools_once_without_authorizing_disconnect(self):
         window = ProxyWindow.__new__(ProxyWindow)
@@ -783,6 +862,20 @@ class FirstTextEventAcceptance(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.addon._first_text_loop = asyncio.get_running_loop()
 
+    async def test_round_robin_excludes_failed_accounts_across_recovery(self):
+        addon = self.addon
+        addon._round_robin_accounts = {key: (f"token-{key}", f"account-{key}") for key in "abc"}
+        addon._report_control_event = Mock()
+        first = ("thread", "first")
+        self.assertEqual(addon._round_robin_auth(first, reserve=True)[0], "token-a")
+        self.flow.metadata["round_robin_http"] = first
+        self.flow.request.headers = {}
+        addon._report_rate_limit_result(self.flow, "http", limited=True, capacity=True)
+        self.assertEqual(addon._round_robin_auth(first, reserve=True)[0], "token-b")
+        addon._round_robin_recovery["thread"] = ("first", ["a", "b"])
+        self.assertEqual(addon._round_robin_auth(("thread", "resume"), reserve=True)[0], "token-c")
+        self.assertEqual(addon._round_robin_auth(("thread", "new"), reserve=True)[0], "token-a")
+
     async def test_target_change_preserves_pending_websocket_round(self):
         addon, flow = self.addon, self.flow
         addon._close_http1_client = Mock(return_value=True)
@@ -862,6 +955,23 @@ class FirstTextEventAcceptance(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         addon._report_first_text_delay.assert_awaited_once_with("token-a", 10, 7)
         self.assertFalse(addon._first_text_samples)
+
+    async def test_disabling_cooldown_cancels_active_timer_and_preserves_late_text(self):
+        addon, flow = self.addon, self.flow
+        addon._first_text_timeout_enabled = True
+        addon._apply_first_text_timeout = AsyncMock()
+        started = time.monotonic()
+        addon._observe_first_text(flow, {"type": "response.created"}, started, "http")
+        key = (flow.id, "http")
+        state = addon._first_text_samples[key]
+        timer = state.timer
+        addon._set_first_text_timeout_enabled(False)
+        self.assertTrue(timer.cancelled())
+        addon._expire_first_text(flow, key, state)
+        addon._observe_first_text(flow, {"type": "response.output_text.delta", "delta": "ok"}, started + 12, "http")
+        await asyncio.sleep(0)
+        addon._apply_first_text_timeout.assert_not_awaited()
+        addon._report_first_text_delay.assert_awaited_once_with("token-a", started, 12)
 
     async def test_terminal_or_tool_before_deadline_disarms_timeout(self):
         addon, flow = self.addon, self.flow
@@ -1078,6 +1188,21 @@ class FirstTextEventAcceptance(unittest.IsolatedAsyncioTestCase):
         self.assertIs(addon._first_text_samples[key], state)
         self.assertEqual(state.created, started + 1)
         addon._finish_first_text(flow.id)
+
+    async def test_reenabling_timeout_does_not_restore_old_failover(self):
+        addon, flow = self.addon, self.flow
+        addon._first_text_timeout_enabled = True
+        addon._send_control_message = Mock(return_value='{"access_token":"token-b","account_id":"account-b"}')
+        addon._disconnect_first_text = Mock(return_value=True)
+        started = time.monotonic()
+        key = (flow.id, "http")
+        state = addon._start_first_text(flow, "http", started, turn_ids=("thread", "turn"))
+        addon._first_text_deadline(flow, key, state, started)
+        addon._set_first_text_timeout_enabled(True, started + 1, polled=True)
+        while addon._progress_switch_pending:
+            await asyncio.sleep(0.01)
+        addon._disconnect_first_text.assert_called_once_with(flow, state, check_only=True)
+        self.assertIsNone(addon._take_progress_backup(state.turn_ids))
 
     async def test_progress_deadlines_learn_separately_for_request_size_and_concurrency(self):
         addon, flow = self.addon, self.flow

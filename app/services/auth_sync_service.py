@@ -463,6 +463,11 @@ class AuthSyncService:
         return state
 
     @_serialize_auth_files
+    def get_current_access_auth(self) -> tuple[str, str]:
+        state = self._read_source_state()
+        return (state["access_token"], state["account_id"]) if state else ("", "")
+
+    @_serialize_auth_files
     def _sync_once(self) -> None:
         file_signature = self._get_file_signature(self.source_path)
         if file_signature is None:

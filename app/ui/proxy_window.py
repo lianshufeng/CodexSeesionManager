@@ -116,7 +116,11 @@ class ProxyWindow:
         loaded_config = self.config_service.load()
         self._startup_auto_start_codex = loaded_config is not None and loaded_config.auto_start_codex
         self.auto_start_codex_var = tk.BooleanVar(value=self._startup_auto_start_codex)
+        self._round_robin = loaded_config is not None and loaded_config.round_robin
+        self.round_robin_var = tk.BooleanVar(value=self._round_robin)
+        self._round_robin_recovery = {}
         self._first_text_timeout_enabled = loaded_config is not None and loaded_config.first_text_timeout
+        self._first_text_disabled_at = 0.0
         self.first_text_timeout_var = tk.BooleanVar(value=self._first_text_timeout_enabled)
         self._first_text_delays: dict[str, tuple[float, str, float | None]] = {}
         auto_retry_enabled = loaded_config.auto_retry if loaded_config is not None else False
@@ -455,6 +459,11 @@ class ProxyWindow:
             f"等待 {FIRST_TEXT_TIMEOUT_SECONDS} 秒仍无响应进度时，有近期出字正常的备选账号可提前换一次。"
             "有可用备选账号时，先换号，再断开可单独结束的超时连接。"
         ))
+        round_robin_check = ttk.Checkbutton(
+            install_actions, text="轮询策略", variable=self.round_robin_var, command=self._on_round_robin_toggled,
+        )
+        round_robin_check.pack(side="right", padx=(0, 8))
+        self._bind_widget_tooltip(round_robin_check, "自动负载开启时，每个可用账号轮流处理一个新轮次。")
         ttk.Checkbutton(
             install_actions, text="自动启动 Codex", variable=self.auto_start_codex_var,
             command=self._persist_config,
@@ -882,7 +891,7 @@ class ProxyWindow:
             retry_drops = expected.keys() & {item[0] for item in dropped_items}
             for refresh_token in retry_drops:
                 expected.pop(refresh_token)
-            if not dropped_items or not self._auto_load_enabled:
+            if not dropped_items or not self._auto_load_enabled or self._round_robin_enabled():
                 return
 
             target_refresh_token = self._auto_load_target_refresh_token
@@ -928,7 +937,7 @@ class ProxyWindow:
             print(quota_drop_message, flush=True)
 
     def _on_auto_load_access_token_used(self, access_token: str, usage_scope: str = "") -> None:
-        if usage_scope not in (ProxyControlMessage.TURN_RETRY, ProxyControlMessage.DISCOVERY):
+        if not self._round_robin_enabled() and usage_scope not in (ProxyControlMessage.TURN_RETRY, ProxyControlMessage.DISCOVERY):
             self._update_proxy_kill_pending_for_used_token(access_token)
         refresh_token = self.auth_sync_service.record_traffic_by_access_token(access_token)
         if not refresh_token:
@@ -968,6 +977,8 @@ class ProxyWindow:
             self._auto_load_enabled = enabled
         self._persist_config()
         if enabled:
+            if self._round_robin_enabled():
+                self._first_text_disabled_at = time.monotonic()
             self._recompute_auto_load_target()
             return
         self._last_model_refresh_token = ""
@@ -1013,6 +1024,24 @@ class ProxyWindow:
             self._set_auto_load_target("", "")
             self._clear_proxy_kill_pending()
 
+    def _round_robin_enabled(self) -> bool:
+        return getattr(self, "_round_robin", False) and self._auto_load_enabled and not self._is_relay_active()
+
+    def _on_round_robin_toggled(self) -> None:
+        self._round_robin = self.round_robin_var.get()
+        with self._auto_load_lock:
+            self._round_robin_recovery.clear()
+        if self._round_robin_enabled():
+            self._first_text_disabled_at = time.monotonic()
+            self._clear_proxy_kill_pending()
+        self._persist_config()
+        self._recompute_auto_load_target()
+
+    def _round_robin_rows(self, rows):
+        return [row for row in rows if not row.disabled and row.access_token
+                and self._is_auto_load_quota_usable(row.quota)
+                and not self._auth_cooldown.upstream_remaining(self._auth_cooldown.key(row))]
+
     def _recompute_auto_load_target(self, *, targeted_timeout: bool = False, excluded_accounts=frozenset()) -> None:
         if self._is_relay_active():
             self._set_auto_load_target("", "")
@@ -1024,8 +1053,12 @@ class ProxyWindow:
             current_refresh_token = self._auto_load_target_refresh_token
             current_access_token = self._auto_load_target_access_token
         rows = self.auth_sync_service.list_auth_rows()
-        rows = [row for row in rows if not row.disabled and self._is_auto_load_quota_usable(row.quota)
-                and not self._auth_cooldown.remaining(self._auth_cooldown.key(row))]
+        round_robin = self._round_robin_enabled()
+        if round_robin:
+            rows = self._round_robin_rows(rows)
+        else:
+            rows = [row for row in rows if not row.disabled and self._is_auto_load_quota_usable(row.quota)
+                    and not self._auth_cooldown.remaining(self._auth_cooldown.key(row))]
         if excluded_accounts:
             rows = [row for row in rows if row.access_token and self._auth_cooldown.key(row) not in excluded_accounts]
             if not rows:
@@ -1037,7 +1070,7 @@ class ProxyWindow:
             self.refresh_auth_files(update_status=False)
             return
         using_warmup = False
-        if self.quota_warmup_var.get():
+        if not round_robin and self.quota_warmup_var.get():
             warmup_rows = [row for row in rows if self._is_quota_warmup_candidate(row.quota)]
             if warmup_rows:
                 rows = warmup_rows
@@ -1047,7 +1080,7 @@ class ProxyWindow:
             for row in rows
             if row.load_strategy == LoadStrategy.PRIORITY
         ]
-        if priority_rows and not using_warmup:
+        if priority_rows and not using_warmup and not round_robin:
             rows = priority_rows
         row = max(rows, key=lambda item: (self._quota_priority(item.quota), item.refresh_token))
         target_changed = row.refresh_token != current_refresh_token or row.access_token != current_access_token
@@ -1057,7 +1090,7 @@ class ProxyWindow:
                 f"[AutoLoad] 负载目标: account_id={row.account_id} refresh_token={row.refresh_token} quota={row.quota}",
                 flush=True,
             )
-        if not targeted_timeout:
+        if not targeted_timeout and not round_robin:
             self._sync_proxy_kill_pending_with_target(row.access_token)
         self.refresh_auth_files(update_status=False)
 
@@ -1289,6 +1322,7 @@ class ProxyWindow:
                 auto_retry=self.auto_retry_var.get(),
                 auto_start_codex=self.auto_start_codex_var.get(),
                 first_text_timeout=self.first_text_timeout_var.get(),
+                round_robin=self.round_robin_var.get(),
                 quota_warmup=self.quota_warmup_var.get(),
                 quota_warmup_model=self.quota_warmup_model_var.get().strip() or DEFAULT_WARMUP_MODEL,
                 auto_reset_credit=self.auto_reset_credit_var.get(),
@@ -2010,6 +2044,12 @@ class ProxyWindow:
         self.use_upstream_proxy_var.set(loaded_config.use_upstream_proxy)
         self.auto_load_var.set(loaded_config.auto_load)
         self.auto_retry_var.set(loaded_config.auto_retry)
+        if loaded_config.round_robin and not self._round_robin:
+            self._first_text_disabled_at = time.monotonic()
+        self._round_robin = loaded_config.round_robin
+        self.round_robin_var.set(self._round_robin)
+        if self._first_text_timeout_enabled and not loaded_config.first_text_timeout:
+            self._first_text_disabled_at = time.monotonic()
         self._first_text_timeout_enabled = loaded_config.first_text_timeout
         self.first_text_timeout_var.set(loaded_config.first_text_timeout)
         self.codex_retry_service.set_enabled(loaded_config.auto_retry)
@@ -2094,19 +2134,40 @@ class ProxyWindow:
                 },
                 ensure_ascii=False,
             )
+        rows = self.auth_sync_service.list_auth_rows()
+        disabled = [row for row in rows if row.disabled]
+        disabled_digests = {sha256(row.access_token.encode()).hexdigest() for row in disabled if row.access_token}
+        disabled_ids = {row.account_id for row in disabled if row.account_id}
         with self._auto_load_lock:
-            if not self._auto_load_enabled:
-                token = ""
-                account_id = ""
-            else:
-                token = self._auto_load_target_access_token
-                account_id = self._auto_load_target_account_id
+            manual = not self._auto_load_enabled
+            token = self._auto_load_target_access_token
+            account_id = self._auto_load_target_account_id
+        if manual:
+            token, account_id = self.auth_sync_service.get_current_access_auth()
+        blocked = account_id in disabled_ids or sha256(token.encode()).hexdigest() in disabled_digests
+        if blocked:
+            token = account_id = ""
+        round_robin = self._round_robin_enabled()
+        with self._auto_load_lock:
+            now = time.monotonic()
+            recoveries = {thread: (turn, accounts) for thread, (turn, accounts, expires)
+                          in getattr(self, "_round_robin_recovery", {}).items() if expires > now}
         return json.dumps(
             {
                 "credential_type": CREDENTIAL_TYPE_CODEX_AUTH,
                 "access_token": token,
                 "account_id": account_id,
-                "first_text_timeout": self._first_text_timeout_enabled,
+                "manual_auth": manual,
+                "manual_auth_blocked": manual and blocked,
+                "disabled_token_digests": sorted(disabled_digests),
+                "disabled_account_ids": sorted(disabled_ids),
+                "first_text_timeout": self._first_text_timeout_enabled and not round_robin,
+                "round_robin_accounts": [
+                    (sha256(self._auth_cooldown.key(row).encode()).hexdigest(), row.access_token, row.account_id)
+                    for row in self._round_robin_rows(rows)
+                ] if round_robin else None,
+                "round_robin_recovery": recoveries if round_robin else {},
+                "first_text_disabled_at": getattr(self, "_first_text_disabled_at", 0.0),
             },
             ensure_ascii=False,
         )
@@ -2159,8 +2220,14 @@ class ProxyWindow:
                         continue
                     if payload.startswith(ProxyControlMessage.RATE_LIMIT + " "):
                         parts = payload.split()
-                        if len(parts) in (2, 4) or (len(parts) == 5 and parts[4] == "capacity"):
-                            self._post_ui(lambda values=parts[1:]: self._on_auth_rate_limit(*values))
+                        cause = ""
+                        if len(parts) in (3, 5):
+                            label, _, seconds = parts[-1].partition(":")
+                            if label in ("capacity", "http_429") and (not seconds or seconds.isascii() and seconds.isdecimal()):
+                                cause = parts.pop()
+                        if len(parts) in (2, 4):
+                            self._post_ui(lambda values=parts[1:], reason=cause:
+                                          self._on_auth_rate_limit(*values, cause=reason))
                         continue
                     if payload.startswith(ProxyControlMessage.FIRST_TEXT_RECOVER + " "):
                         parts = payload.split()
@@ -2270,6 +2337,11 @@ class ProxyWindow:
                         continue
                     if payload == ProxyControlMessage.AUTH:
                         conn.sendall((self._get_auto_load_target_auth_payload() + "\n").encode("utf-8"))
+                        continue
+                    if payload == ProxyControlMessage.FIRST_TEXT_STATUS:
+                        reply = PROXY_ACK_YES if self._first_text_timeout_enabled and not self._round_robin_enabled() else PROXY_ACK_NO
+                        disabled_at = getattr(self, "_first_text_disabled_at", 0.0)
+                        conn.sendall(f"{reply} {disabled_at}\n".encode("utf-8"))
                         continue
                     token = self._get_auto_load_target_access_token()
                     conn.sendall((token + "\n").encode("utf-8"))
@@ -3901,6 +3973,8 @@ del "%~f0" >nul 2>nul
         return bool(percentages) and percentages[0] == 100 and all(value > 0 for value in percentages)
 
     def _format_auth_load_mark(self, row: AuthFileRow, load_refresh_token: str) -> str:
+        if self._round_robin_enabled():
+            return "●" if row.refresh_token == self._last_model_refresh_token and not row.disabled else ""
         if load_refresh_token:
             if row.refresh_token == load_refresh_token:
                 return "●"
@@ -4228,7 +4302,7 @@ del "%~f0" >nul 2>nul
         self.root.after(1000, self._tick_reset_credit_countdown)
 
     def _format_auth_cooldown(self, row):
-        seconds = self._auth_cooldown.remaining(self._auth_cooldown.key(row))
+        seconds = self._load_cooldown_remaining(row)
         return f"{seconds}秒" if seconds else ""
 
     def _on_auth_rate_limit_miss(self, access_token):
@@ -4239,6 +4313,8 @@ del "%~f0" >nul 2>nul
 
     def _on_first_text_timeout_toggled(self) -> None:
         self._first_text_timeout_enabled = self.first_text_timeout_var.get()
+        if not self._first_text_timeout_enabled:
+            self._first_text_disabled_at = time.monotonic()
         self._persist_config()
 
     def _set_first_text_delay(self, key, stamp, value, seconds=None):
@@ -4302,8 +4378,9 @@ del "%~f0" >nul 2>nul
 
     def _on_first_text_timeout(self, token, stamp, phase="text", started_at=None):
         started_at = stamp if started_at is None else started_at
-        if (not self._first_text_timeout_enabled or not math.isfinite(stamp)
+        if (not self._first_text_timeout_enabled or self._round_robin_enabled() or not math.isfinite(stamp)
                 or not math.isfinite(started_at) or started_at > stamp
+                or started_at < getattr(self, "_first_text_disabled_at", 0.0)
                 or phase != "text" or self._is_relay_active()):
             return PROXY_ACK_NO
         row = next((row for row in self.auth_sync_service.list_auth_rows() if row.access_token == token), None)
@@ -4331,13 +4408,25 @@ del "%~f0" >nul 2>nul
         target = self._get_auto_load_target_access_token()
         return PROXY_ACK_YES if target and target != token else PROXY_ACK_OK
 
+    def _load_cooldown_remaining(self, row):
+        remaining = self._auth_cooldown.upstream_remaining if self._round_robin_enabled() else self._auth_cooldown.remaining
+        return remaining(self._auth_cooldown.key(row))
+
     def _on_auth_rate_limit(self, access_token, thread_id="", turn_id="", cause=""):
         rows = self.auth_sync_service.list_auth_rows()
         row = next((row for row in rows if row.access_token == access_token), None)
         if row is None:
             return
-        seconds = self._auth_cooldown.hit(self._auth_cooldown.key(row))
-        print(f"[AutoLoad] 账号限流: account_id={row.account_id} 冷却={seconds}秒", flush=True)
+        key = self._auth_cooldown.key(row)
+        cause, _, retry_after = cause.partition(":")
+        if self._round_robin_enabled():
+            if cause != "capacity":
+                self._auth_cooldown.hold_upstream(key, int(retry_after) if retry_after else 60)
+            seconds = self._auth_cooldown.upstream_remaining(key)
+        else:
+            seconds = self._auth_cooldown.hit(key, upstream=cause != "capacity")
+        reason = {"capacity": "模型容量不足", "http_429": "上游 HTTP 429"}.get(cause, "上游限流")
+        print(f"[AutoLoad] 账号限流: account_id={row.account_id} 冷却={seconds}秒 原因={reason}", flush=True)
         self._recompute_auto_load_target()
         self.refresh_auth_files(update_status=False)
         if thread_id and turn_id:
@@ -4352,20 +4441,20 @@ del "%~f0" >nul 2>nul
         if source is None:
             self._log_quota_recovery(f"自动恢复已停止：无法确认原账号，轮次 {turn_id}", thread_id)
             return
-        excluded = frozenset()
+        excluded = frozenset({self._auth_cooldown.key(source)}) if self._round_robin_enabled() else frozenset()
 
         def has_backup():
             target = self._get_auto_load_target_access_token()
             return not self._closing and any(
                 target == row.access_token and bool(target)
                 and self._auth_cooldown.key(row) not in excluded
-                and not self._auth_cooldown.remaining(self._auth_cooldown.key(row))
+                and not self._load_cooldown_remaining(row)
                 for row in rows
             )
 
         def prepare_backup(failed_accounts):
             nonlocal excluded
-            excluded = failed_accounts
+            excluded = excluded | failed_accounts
             if not has_backup():
                 self._recompute_auto_load_target(targeted_timeout=True, excluded_accounts=excluded)
             if not has_backup():
@@ -4377,8 +4466,18 @@ del "%~f0" >nul 2>nul
             )
             return True
 
+        def request(method, params, **kwargs):
+            if method == "turn/start" and self._round_robin_enabled():
+                with self._auto_load_lock:
+                    now = time.monotonic()
+                    self._round_robin_recovery = {thread: recovery for thread, recovery
+                                                  in self._round_robin_recovery.items() if recovery[2] > now}
+                    accounts = sorted(sha256(account.encode()).hexdigest() for account in excluded)
+                    self._round_robin_recovery[thread_id] = (turn_id, accounts, now + 30)
+            return self._app_server_mqtt.request(method, params, **kwargs)
+
         self.quota_recovery_service.recover_load_switch(
-            thread_id, turn_id, self._app_server_mqtt.request, self.root.after, self._post_ui,
+            thread_id, turn_id, request, self.root.after, self._post_ui,
             has_backup, stalled=stalled, failed_account=self._auth_cooldown.key(source), prepare_backup=prepare_backup,
         )
 

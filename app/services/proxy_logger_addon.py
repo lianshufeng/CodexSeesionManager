@@ -9,6 +9,7 @@ import socket
 import sys
 import time
 from collections import OrderedDict, deque
+from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from math import ceil
 from pathlib import Path
@@ -177,6 +178,16 @@ class ProxyLoggerAddon:
         self._progress_switches: OrderedDict[tuple, ProgressFailover] = OrderedDict()
         self._progress_switch_pending: set[tuple] = set()
         self._first_text_timeout_enabled = False
+        self._first_text_disabled_at = 0.0
+        self._manual_auth = False
+        self._manual_auth_blocked = False
+        self._disabled_token_digests = set()
+        self._disabled_account_ids = set()
+        self._round_robin_accounts = None
+        self._round_robin_cursor = ""
+        self._round_robin_turns = OrderedDict()
+        self._round_robin_recovery = {}
+        self._round_robin_consumed = {}
         self._token_speed = ResponseTokenSpeedService(self._report_token_speed, ledger_path, self._observe_error_payload)
 
     def load(self, loader) -> None:
@@ -318,6 +329,12 @@ class ProxyLoggerAddon:
 
     def _watch_manual_kill(self) -> None:
         while not self._stop_event.wait(0.5):
+            if self._first_text_timeout_enabled and self._first_text_loop is not None:
+                status = self._send_control_message(ProxyControlMessage.FIRST_TEXT_STATUS, read_response=True).split()
+                if len(status) == 2:
+                    self._first_text_loop.call_soon_threadsafe(
+                        self._set_first_text_timeout_enabled, status[0] == PROXY_ACK_YES, float(status[1]), True,
+                    )
             if not self._should_manual_disconnect():
                 continue
             killed, tracked, reset = self._kill_active_flows_with_stats()
@@ -336,7 +353,8 @@ class ProxyLoggerAddon:
             with socket.create_connection(("127.0.0.1", port), timeout=0.2) as conn:
                 conn.settimeout(0.2)
                 conn.sendall((ProxyControlMessage.AUTH + "\n").encode("utf-8"))
-                data = conn.recv(4096)
+                with conn.makefile("rb") as reply:
+                    data = reply.readline()
         except OSError:
             return "", "", ""
         text = data.decode("utf-8", errors="ignore").strip()
@@ -348,12 +366,87 @@ class ProxyLoggerAddon:
             return text, "", ""
         if not isinstance(auth, dict):
             return "", "", ""
-        self._first_text_timeout_enabled = auth.get("first_text_timeout") is True
+        self._set_first_text_timeout_enabled(auth.get("first_text_timeout") is True,
+                                             auth.get("first_text_disabled_at", self._first_text_disabled_at))
+        self._manual_auth = auth.get("manual_auth") is True
+        self._manual_auth_blocked = auth.get("manual_auth_blocked") is True
+        self._disabled_token_digests = set(auth.get("disabled_token_digests", ()))
+        self._disabled_account_ids = set(auth.get("disabled_account_ids", ()))
+        accounts = auth.get("round_robin_accounts")
+        if accounts is None:
+            with self._rate_limit_lock:
+                self._round_robin_turns.clear()
+                self._round_robin_cursor = ""
+        self._round_robin_accounts = (
+            None if accounts is None else {key: (token, account) for key, token, account in accounts}
+        )
+        self._round_robin_recovery = auth.get("round_robin_recovery", {})
+        self._round_robin_consumed = {thread: turn for thread, turn in self._round_robin_consumed.items()
+                                      if thread in self._round_robin_recovery}
         return (
             str(auth.get("access_token") or ""),
             str(auth.get("account_id") or ""),
             str(auth.get("relay_model") or "").strip() if auth.get("credential_type") == CredentialType.RELAY_API else "",
         )
+
+    def _set_first_text_timeout_enabled(self, enabled: bool, disabled_at: float = 0.0, polled: bool = False) -> None:
+        if disabled_at < self._first_text_disabled_at or (polled and disabled_at == self._first_text_disabled_at):
+            return
+        if (self._first_text_timeout_enabled and not enabled) or disabled_at > self._first_text_disabled_at:
+            for state in self._first_text_samples.values():
+                if state.timer is not None:
+                    state.timer.cancel()
+                    state.timer = None
+            self._progress_switches.clear()
+        self._first_text_disabled_at = disabled_at
+        self._first_text_timeout_enabled = enabled
+
+    def _is_disabled_auth(self, token, account_id):
+        return (account_id in self._disabled_account_ids
+                or bool(token and sha256(token.encode()).hexdigest() in self._disabled_token_digests))
+
+    def _round_robin_auth(self, turn, *, reserve=False, connected_token=None):
+        with self._rate_limit_lock:
+            accounts = self._round_robin_accounts
+            bound, failed = self._round_robin_turns.get(turn, (None, set()))
+            if bound in accounts and bound not in failed:
+                self._round_robin_turns.move_to_end(turn)
+                return accounts[bound]
+            recovery = self._round_robin_recovery.get(turn[0]) if len(turn) == 2 else None
+            if (bound is None and recovery and turn[1] != recovery[0]
+                    and self._round_robin_consumed.get(turn[0]) != recovery[0]):
+                failed = failed.union(recovery[1])
+            else:
+                recovery = None
+            choices = sorted(accounts.keys() - failed)
+            if not choices:
+                return "", ""
+            key = next((key for key in choices if key > self._round_robin_cursor), choices[0])
+            if connected_token:
+                key = next((key for key in choices if accounts[key][0] == connected_token), key)
+            if reserve:
+                if recovery:
+                    self._round_robin_consumed[turn[0]] = recovery[0]
+                self._round_robin_cursor = key
+                self._round_robin_turns[turn] = (key, failed)
+                self._round_robin_turns.move_to_end(turn)
+                if len(self._round_robin_turns) > 2048:
+                    self._round_robin_turns.popitem(last=False)
+            return accounts[key]
+
+    @staticmethod
+    def _retry_after_seconds(value):
+        try:
+            if len(value) <= 12 and value.isascii() and value.isdecimal():
+                return int(value)
+            return max(0, ceil(parsedate_to_datetime(value).timestamp() - time.time()))
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+
+    def _uses_manual_model_auth(self, flow):
+        return (self._manual_auth and self._should_use_selected_auth(flow)
+                and flow.request.host.lower() in {"chatgpt.com", "chat.openai.com"}
+                and flow.request.headers.get("originator") != QUOTA_WARMUP_ORIGINATOR)
 
     def _rewrite_auth_headers(self, flow: http.HTTPFlow, access_token: str, account_id: str) -> bool:
         if not access_token:
@@ -576,7 +669,8 @@ class ProxyLoggerAddon:
             return
         self._remember_rate_limit_flow("http:" + flow.id, flow)
         if resp.status_code == 429:
-            self._report_rate_limit_result(flow, "http", limited=True)
+            retry_after = self._retry_after_seconds(resp.headers.get("retry-after", "").strip())
+            self._report_rate_limit_result(flow, "http", limited=True, http_429=True, retry_after=retry_after)
         content_type = resp.headers.get("content-type", "").lower()
         if resp.status_code != 200 or "text/event-stream" not in content_type:
             self._finish_first_text(flow.id, "http")
@@ -702,6 +796,9 @@ class ProxyLoggerAddon:
         original_token = self._extract_bearer_token(flow)
         selected_token, selected_account_id, relay_model = self._get_selected_auth()
         use_selected_auth = self._should_use_selected_auth(flow)
+        manual_model_auth = self._uses_manual_model_auth(flow)
+        if self._manual_auth and not manual_model_auth:
+            selected_token = selected_account_id = ""
         is_model_http = use_selected_auth and flow.request.method == "POST"
         model_request = None
         if is_model_http and not relay_model:
@@ -712,7 +809,22 @@ class ProxyLoggerAddon:
         request = model_request if self._first_text_timeout_enabled else None
         turn_ids = ()
         turn_retry = False
-        if self._first_text_timeout_enabled and use_selected_auth and not relay_model:
+        is_model_upgrade = flow.request.headers.get("upgrade", "").lower() == "websocket"
+        if (self._round_robin_accounts is not None and original_token and use_selected_auth
+                and flow.request.headers.get("originator") != QUOTA_WARMUP_ORIGINATOR):
+            turn_ids = self._codex_turn_ids(flow.request.headers.get(_CODEX_TURN_METADATA_HEADER))
+            generates = isinstance(model_request, dict) and model_request.get("generate") is not False
+            turn = turn_ids or (flow.id,)
+            if is_model_upgrade or generates:
+                selected_token, selected_account_id = self._round_robin_auth(turn, reserve=generates)
+                if not selected_token:
+                    flow.response = http.Response.make(503, b'{"error":{"code":"autoload_no_candidates"}}',
+                                                       {"content-type": "application/json"})
+                    return
+                if generates:
+                    flow.metadata["round_robin_http"] = turn
+                    request = model_request
+        if self._first_text_timeout_enabled and use_selected_auth and not relay_model and not self._manual_auth:
             if is_model_http:
                 if (isinstance(request, dict) and request.get("stream") is True
                         and not request.get("previous_response_id") and request.get("generate") is not False):
@@ -721,9 +833,12 @@ class ProxyLoggerAddon:
                 turn_ids = self._codex_turn_ids(flow.request.headers.get(_CODEX_TURN_METADATA_HEADER))
             if turn_ids and selected_token and original_token:
                 backup = self._take_progress_backup(turn_ids)
-                if backup:
+                if backup and not self._is_disabled_auth(*backup):
                     selected_token, selected_account_id = backup
                     turn_retry = True
+        if self._is_disabled_auth(selected_token, selected_account_id):
+            selected_token = selected_account_id = ""
+            turn_retry = False
         if relay_model and use_selected_auth:
             self._strip_codex_responses_lite_header(flow)
             self._rewrite_relay_http_model(flow, relay_model)
@@ -737,15 +852,26 @@ class ProxyLoggerAddon:
             ) and selected_token != original_token
         metadata = getattr(flow, "metadata", None)
         if isinstance(metadata, dict):
-            metadata[_SELECTED_AUTH_METADATA_KEY] = selected_token if selected_auth_replaced else ""
+            metadata[_SELECTED_AUTH_METADATA_KEY] = selected_token if selected_auth_replaced and not manual_model_auth else ""
         usage_token = selected_token if selected_auth_replaced else original_token
+        if use_selected_auth and (
+            (manual_model_auth and self._manual_auth_blocked)
+            or self._is_disabled_auth(usage_token, flow.request.headers.get("chatgpt-account-id", ""))
+        ):
+            _log("已阻止使用禁用账号发起模型请求")
+            flow.response = http.Response.make(403, b'{"error":{"code":"account_disabled"}}',
+                                               {"content-type": "application/json"})
+            return
         flow.metadata["rate_limit_usage_token"] = usage_token
-        is_model_upgrade = flow.request.headers.get("upgrade", "").lower() == "websocket"
         if use_selected_auth and (is_model_http or is_model_upgrade):
             request_id = "http" if is_model_http else "upgrade"
             trace_turn = self._codex_turn_ids(flow.request.headers.get(_CODEX_TURN_METADATA_HEADER))
             flow.metadata["model_request_trace"] = (request_id, trace_turn)
-            route = "backup" if turn_retry else "selected" if selected_auth_replaced else "original"
+            route = "original"
+            if selected_auth_replaced:
+                route = "current" if manual_model_auth else "selected"
+            if turn_retry:
+                route = "backup"
             self._log_model_request(flow, "request", request_id, trace_turn, route=route)
         if turn_retry and flow.request.method != "POST":
             flow.metadata["ws_last_turn"] = turn_ids
@@ -798,12 +924,14 @@ class ProxyLoggerAddon:
         received_at = time.monotonic()
         self._mark_activity()
         self._track_flow(flow)
-        selected_token, _selected_account_id, relay_model = self._get_selected_auth()
-        if relay_model and flow.websocket and flow.websocket.messages and flow.websocket.messages[-1].from_client:
-            self._rewrite_relay_websocket_model(flow, relay_model)
         if flow.websocket and flow.websocket.messages:
             message = flow.websocket.messages[-1]
             if message.from_client:
+                selected_token, _selected_account_id, relay_model = self._get_selected_auth()
+                if self._manual_auth and not self._uses_manual_model_auth(flow):
+                    selected_token = ""
+                if relay_model:
+                    self._rewrite_relay_websocket_model(flow, relay_model)
                 if self._first_text_websocket_request(
                     flow, message.content, received_at, selected_token if not relay_model else "",
                 ):
@@ -891,15 +1019,39 @@ class ProxyLoggerAddon:
             return
         if request.get("type") != "response.create":
             return
-        if len(pending) >= 128:
-            flow.metadata["first_text_ws_overflow"] = True
-            return
         sequence = flow.metadata.get("rate_limit_ws_sequence", 0) + 1
         item = WebSocketResponse(f"ws:{sequence}", request)
         token = flow.metadata.get("rate_limit_usage_token")
+        headers = getattr(flow.request, "headers", {})
+        disabled = self._is_disabled_auth(token, headers.get("chatgpt-account-id", ""))
+        manual_mismatch = self._uses_manual_model_auth(flow) and (
+            self._manual_auth_blocked or bool(selected_token and token != selected_token)
+        )
+        if disabled or manual_mismatch:
+            if not self._close_http1_client(flow):
+                self._reset_flow_tcp_connection(flow)
+            reason = "disabled_account" if disabled else "manual_account_changed"
+            self._log_model_request(flow, "local_abort", item.key, self._codex_turn_ids(item.turn_metadata), reason=reason)
+            return True
+        if len(pending) >= 128:
+            flow.metadata["first_text_ws_overflow"] = True
+            return
         if item.generates and token:
             turn_ids = self._codex_turn_ids(item.turn_metadata)
-            if (turn_ids and selected_token and token != selected_token
+            if self._round_robin_accounts is not None:
+                if not turn_ids and not flow.metadata.get("ws_last_turn"):
+                    turn_ids = flow.metadata.get("model_request_trace", ("", ()))[1]
+                turn = turn_ids or (flow.id,)
+                selected_token, _ = self._round_robin_auth(
+                    turn, reserve=True, connected_token=None if turn_ids else token,
+                )
+                if token != selected_token:
+                    if not self._close_http1_client(flow):
+                        self._reset_flow_tcp_connection(flow)
+                    self._log_model_request(flow, "local_abort", item.key, turn_ids, reason="round_robin_account")
+                    return True
+                flow.metadata.setdefault("round_robin_ws", {})[item.key] = turn
+            elif (turn_ids and selected_token and token != selected_token
                     and turn_ids != flow.metadata.get("ws_last_turn")
                     and not pending and not flow.metadata.get("first_text_ws_overflow")
                     and self._close_http1_client(flow)):
@@ -955,6 +1107,7 @@ class ProxyLoggerAddon:
             if self._is_successful_model_response(flow, payload):
                 self._report_rate_limit_result(flow, item.key, limited=False)
         if event in RESPONSE_TERMINAL_EVENTS:
+            flow.metadata.get("round_robin_ws", {}).pop(item.key, None)
             if item.response_id:
                 finished.append(item.response_id)
             pending.remove(item)
@@ -992,7 +1145,7 @@ class ProxyLoggerAddon:
             self._progress_history.popitem(last=False)
 
     def _arm_first_text(self, flow, key, state, since):
-        if self._first_text_timeout_enabled:
+        if self._first_text_timeout_enabled and state.started_at >= self._first_text_disabled_at:
             remaining = max(0, since + FIRST_TEXT_TIMEOUT_SECONDS - time.monotonic())
             state.timer = self._first_text_loop.call_later(
                 remaining, self._first_text_deadline, flow, key, state, since,
@@ -1086,7 +1239,8 @@ class ProxyLoggerAddon:
 
     def _expire_first_text(self, flow, key, state, since=None, progress_limit=False):
         phase_start = state.created if state.created is not None else state.started_at
-        if (self._first_text_samples.get(key) is not state or not flow.live or state.expired
+        if (not self._first_text_timeout_enabled or self._first_text_samples.get(key) is not state
+                or not flow.live or state.expired
                 or (since is not None and phase_start != since)
                 or state.timer is None or state.timer.cancelled()):
             return
@@ -1166,7 +1320,9 @@ class ProxyLoggerAddon:
         else:
             state.expired = False
             if deferred is not None:
-                await asyncio.to_thread(self._report_rate_limit_result, flow, state.request_id, limited=deferred)
+                await asyncio.to_thread(self._report_rate_limit_result, flow, state.request_id,
+                                        limited=deferred[0], capacity=deferred[1], http_429=deferred[2],
+                                        retry_after=deferred[3])
             if state.late_delay is not None:
                 await self._report_first_text_delay(token, state.created, state.late_delay)
 
@@ -1212,6 +1368,7 @@ class ProxyLoggerAddon:
             with self._rate_limit_lock:
                 reported = state.request_id in flow.metadata.get("rate_limit_reported", ())
             if (reported or not self._first_text_timeout_enabled or not flow.live or state.created is not None
+                    or state.started_at < self._first_text_disabled_at
                     or self._first_text_samples.get(key) is not state):
                 return
             if not reply:
@@ -1303,7 +1460,7 @@ class ProxyLoggerAddon:
         except (ValueError, TypeError, KeyError, AttributeError):
             return ()
 
-    def _report_rate_limit_result(self, flow, request_id, *, limited, capacity=False):
+    def _report_rate_limit_result(self, flow, request_id, *, limited, capacity=False, http_429=False, retry_after=None):
         token = flow.metadata.get("rate_limit_usage_token", "")
         if not token:
             return
@@ -1313,9 +1470,19 @@ class ProxyLoggerAddon:
                 return
             pending = flow.metadata.get("first_text_pending", {})
             if request_id in pending:
-                pending[request_id] = limited or pending[request_id] is True
+                if pending[request_id] is None or limited:
+                    pending[request_id] = (limited, capacity, http_429, retry_after)
                 return
             seen.append(request_id)
+            if limited:
+                turn = (flow.metadata.get("round_robin_http") if request_id == "http"
+                        else flow.metadata.get("round_robin_ws", {}).get(request_id))
+                binding = self._round_robin_turns.get(turn)
+                if binding is not None:
+                    accounts = self._round_robin_accounts or {}
+                    failed = binding[1]
+                    account_id = getattr(flow.request, "headers", {}).get("chatgpt-account-id")
+                    failed.update(key for key, auth in accounts.items() if auth[0] == token or auth[1] == account_id)
         if not limited:
             self._report_control_event(f"{ProxyControlMessage.RATE_LIMIT_MISS} {token}")
             return
@@ -1328,7 +1495,13 @@ class ProxyLoggerAddon:
                              if item.key == request_id), None)
                 if item is not None:
                     turn_ids = self._codex_turn_ids(item.turn_metadata)
-        suffix = ("capacity",) if turn_ids and capacity else ()
+                if not turn_ids:
+                    turn = flow.metadata.get("round_robin_ws", {}).get(request_id, ())
+                    if len(turn) == 2:
+                        turn_ids = turn
+        suffix = ("capacity",) if capacity else ("http_429",) if http_429 else ()
+        if http_429 and retry_after is not None:
+            suffix = (f"http_429:{retry_after}",)
         self._report_control_event(" ".join((ProxyControlMessage.RATE_LIMIT, token, *turn_ids, *suffix)))
 
     def websocket_start(self, flow: http.HTTPFlow) -> None:

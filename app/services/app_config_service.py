@@ -31,6 +31,7 @@ class AppConfig:
     language_name: str = "ja-JP"
     auto_start_codex: bool = False
     first_text_timeout: bool = False
+    round_robin: bool = False
 
 
 class AppConfigService:
@@ -76,6 +77,7 @@ class AppConfigService:
             auto_retry=bool(data.get("auto_retry", False)),
             auto_start_codex=data.get("auto_start_codex") is True,
             first_text_timeout=data.get("first_text_timeout") is True,
+            round_robin=data.get("round_robin") is True,
             quota_warmup=quota_warmup,
             quota_warmup_model=str(data.get("quota_warmup_model") or "gpt-6-luna").strip() or "gpt-6-luna",
             auto_reset_credit=bool(data.get("auto_reset_credit", False)),
@@ -102,6 +104,7 @@ class AppConfigService:
             "auto_retry": config.auto_retry,
             "auto_start_codex": config.auto_start_codex,
             "first_text_timeout": config.first_text_timeout,
+            "round_robin": config.round_robin,
             "quota_warmup": config.quota_warmup,
             "quota_warmup_model": config.quota_warmup_model,
             "auto_reset_credit": config.auto_reset_credit,

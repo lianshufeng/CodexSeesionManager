@@ -390,7 +390,7 @@ class ProxyRateLimitAcceptance(unittest.TestCase):
 
         error = b'data: {"type":"error","error":{"code":"rate_limit_exceeded"}}\n\n'
         sse = {"content-type": "text/event-stream"}
-        self.assertEqual(respond(http.Response.make(429)), "RATE_LIMIT token-a")
+        self.assertEqual(respond(http.Response.make(429)), "RATE_LIMIT token-a http_429")
         addon._report_control_event.assert_called_once()
         self.assertEqual(respond(http.Response.make(200, headers=sse), error), "RATE_LIMIT token-a")
         addon._report_control_event.assert_called_once()
