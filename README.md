@@ -83,6 +83,8 @@ Codex Session Manager 是一个面向 Windows 的 Codex 账户管理工具，核
 
 管理器可通过 `--remote-port 9233` 指定其他调试端口，或使用 `CODEX_DEBUG_PORT` 环境变量（命令行参数优先）；`--remote-port 0` 关闭调试连接及自动重试，`CODEX_AUTO_RETRY=0` 仅禁用自动重试。
 
+开启“自动重试”后，管理器也会检查桌面版当前聊天的队列暂停提示，通过同一调试连接定位并点击旁边可用的“继续”按钮。点击后该聊天冷却 30 秒。
+
 ## 长连接与流量矫正
 
 Codex 可能存在 WebSocket 或其他长连接。目标 token 切换后，旧连接不一定会立刻断开。程序会做两类处理：

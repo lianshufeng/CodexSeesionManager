@@ -23,8 +23,21 @@ RETRY_SCRIPT = r"""
         const card = button.closest('aside,[role="alert"]');
         return card && visible(card) && capacityPattern.test(card.innerText || '') ? card : null;
     };
-    const buttonText = button => [button.innerText || button.textContent || '', button.getAttribute('aria-label') || ''].join(' ')
-        .replace(/\s+/g, ' ').trim();
+    const normalize = text => text.replace(/\s+/g, ' ').trim();
+    const buttonText = button => normalize([button.innerText || button.textContent || '', button.getAttribute('aria-label') || ''].join(' '));
+    const disabled = button => button.matches(':disabled') || button.closest('[aria-disabled="true"]');
+    const isQueueContinue = button => {
+        const label = normalize(button.getAttribute('aria-label') || button.innerText || '');
+        if (!/^(继续|resume|continue)$/i.test(label)) return false;
+        const paused = /^(?:由于你中断了当前响应[，,]\s*队列已暂停[。.]?|(?:the )?queue (?:is |was )?paused because you interrupted(?: the current response)?[.]?)$/i;
+        // 只检查按钮旁边的提示，避免匹配聊天正文或侧栏。
+        for (let element = button, depth = 0; element.parentElement && depth < 3; depth++, element = element.parentElement) {
+            if ([...element.parentElement.children].some(sibling =>
+                sibling !== element && visible(sibling) && paused.test(normalize(sibling.innerText || ''))
+            )) return true;
+        }
+        return false;
+    };
     const countdown = text => [...text.matchAll(/(\d+(?:\.\d+)?)\s*(?:秒|s(?:ec(?:ond)?s?)?\b)/gi)]
         .some(match => Number(match[1]) > 0);
     const lastRetry = threadId => Math.max(state.retried.get(threadId) ?? -Infinity,
@@ -62,15 +75,15 @@ RETRY_SCRIPT = r"""
     const cooldownKey = currentId || location.href;
     const recent = lastRetry(cooldownKey);
     let candidates = 0;
-    for (const button of document.querySelectorAll('button,[role="button"]')) {
-        if (button.closest('[data-app-action-sidebar-thread-row]') || !visible(button)) continue;
+    const buttons = [...document.querySelectorAll('button,[role="button"]')].filter(button =>
+        !button.closest('[data-app-action-sidebar-thread-row]') && visible(button));
+    for (const button of buttons) {
         const text = buttonText(button);
         if (!actionPattern.test(text)) continue;
         const card = errorCard(button);
         if (!card) continue;
         candidates++;
-        if (button.matches(':disabled') || button.closest('[aria-disabled="true"]') ||
-            countdown(text) || now - recent < 30000) continue;
+        if (disabled(button) || countdown(text) || now - recent < 30000) continue;
         button.click();
         state.retried.set(cooldownKey, now);
         if (state.pending) state.pending.clicked = true;
@@ -79,6 +92,14 @@ RETRY_SCRIPT = r"""
     if (state.pending) {
         if (now - state.pending.openedAt >= 15000) return restore('no_retry_button');
         return {action: 'waiting', candidates};
+    }
+    if (now - recent >= 30000) {
+        const queueButtons = buttons.filter(isQueueContinue);
+        if (queueButtons.length === 1 && !disabled(queueButtons[0])) {
+            queueButtons[0].click();
+            state.retried.set(cooldownKey, now);
+            return {action: 'continued', threadId: currentId, cooldownKey, clickedAt: now};
+        }
     }
     // 用户在输入时不切换会话，避免中断草稿编辑。
     const focused = document.activeElement;

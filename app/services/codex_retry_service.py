@@ -15,7 +15,7 @@ from app.services.codex_retry_script import RETRY_SCRIPT
 
 
 class CodexRetryService:
-    """通过 Chromium DevTools 监控 Codex 页面中的容量重试按钮。
+    """通过 Chromium DevTools 监控 Codex 页面中的容量重试和队列继续按钮。
 
     通过侧栏错误标记打开后台会话，检查重试入口后返回原会话。
     侧栏未展开或未加载的会话不在巡检范围内。
@@ -167,9 +167,9 @@ class CodexRetryService:
             result = self._evaluate(ws, expression)
             self._initialized_targets.add(socket_url)
             outcome = result.get("result", {}).get("result", {}).get("value", {})
-            if isinstance(outcome, dict) and outcome.get("action") == "retried":
+            if isinstance(outcome, dict) and outcome.get("action") in ("retried", "continued"):
                 self._retry_cooldowns[str(outcome.get("cooldownKey") or url)] = int(outcome.get("clickedAt") or now)
-            if isinstance(outcome, dict) and outcome.get("action") in ("retried", "opened", "returned", "cancelled"):
+            if isinstance(outcome, dict) and outcome.get("action") in ("retried", "continued", "opened", "returned", "cancelled"):
                 print(f"[CodexRetry] {json.dumps(outcome, ensure_ascii=False)}", flush=True)
         finally:
             ws.close()
