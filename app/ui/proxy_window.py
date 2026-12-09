@@ -3547,20 +3547,6 @@ del "%~f0" >nul 2>nul
             lambda: self._update_correct_traffic_countdown(seconds - 1),
         )
 
-    def _kill_process_by_image_name(self, image_name: str) -> None:
-        result = subprocess.run(
-            ["taskkill", "/im", image_name, "/f"],
-            capture_output=True,
-            text=True,
-            encoding="gbk",
-            errors="replace",
-        )
-        output = (result.stdout or result.stderr).strip()
-        if result.returncode == 0:
-            print(f"[ProxyWindow] 已结束进程: {image_name}", flush=True)
-        else:
-            print(f"[ProxyWindow] 结束进程跳过: {image_name} {output}", flush=True)
-
     def _get_default_codex_launch_row(self) -> CodexInstallRow | None:
         rows = list(self._rows_by_item.values()) or self._scan_codex_installs()
         if not rows:
@@ -4791,9 +4777,10 @@ del "%~f0" >nul 2>nul
         self._ask_restart_codex_after_switch()
 
     def _ask_restart_codex_after_switch(self) -> None:
-        if not messagebox.askyesno("重启 Codex", "切换已完成，是否结束当前 ChatGPT 进程并立即重启？"):
+        if self._timezone_launch_busy or not messagebox.askyesno(
+            "重启 Codex", "切换已完成，是否结束正在运行的 ChatGPT / Codex 进程并重新启动？",
+        ):
             return
-        self._kill_process_by_image_name("chatgpt.exe")
         rows = list(self._rows_by_item.values())
         launch_row = next(
             (row for row in rows if Path(row.path).name.lower() == "chatgpt.exe"),
@@ -4801,10 +4788,39 @@ del "%~f0" >nul 2>nul
         )
         if launch_row is None:
             launch_row = self._get_default_codex_launch_row()
-        if launch_row is None:
+        if launch_row is None or not Path(launch_row.path).exists():
             messagebox.showerror("重启失败", "未找到可启动的 Codex 安装。")
             return
-        self._launch_codex(launch_row)
+
+        self._timezone_launch_cancel = cancel = Event()
+        self._timezone_launch_busy = True
+        self._set_timezone_launch_busy(True)
+        previous_status = self._service_status_var.get()
+        self._service_status_var.set("正在等待旧的 ChatGPT / Codex 进程退出…")
+
+        def finish(errors: list[str]) -> None:
+            if self._closing or cancel.is_set():
+                return
+            self._timezone_launch_busy = False
+            self._set_timezone_launch_busy(False)
+            if errors:
+                self._service_status_var.set("Codex 重启失败")
+                messagebox.showerror("结束进程失败", "\n".join(errors))
+                return
+            self._service_status_var.set(previous_status)
+            self._launch_codex(launch_row)
+
+        def worker() -> None:
+            try:
+                process_rows = self._list_codex_process_rows()
+                if cancel.is_set():
+                    return
+                errors = self._stop_codex_process_rows(process_rows, wait_for_exit=True)
+            except (OSError, psutil.Error) as exc:
+                errors = [str(exc)]
+            self._post_ui(lambda: finish(errors))
+
+        Thread(target=worker, daemon=True).start()
 
     def _edit_selected_relay(self) -> None:
         row = self._get_selected_auth_row()
@@ -5117,29 +5133,37 @@ del "%~f0" >nul 2>nul
             "检测到 Codex/ChatGPT 已在运行，是否结束现有进程并重新启动？",
         ):
             return False
-        process_ids = [row.pid for row in process_rows]
-        item_depths = {str(row.pid): 0 for row in process_rows}
         try:
-            processes = []
-            if automatic:
-                pending_rows = list(process_rows)
-                while pending_rows:
-                    process_row = pending_rows.pop()
-                    pending_rows.extend(process_row.children)
-                    try:
-                        processes.append(psutil.Process(process_row.pid))
-                    except psutil.NoSuchProcess:
-                        continue
-            errors = self._kill_process_ids(process_ids, item_depths)
-            if automatic and not errors:
-                _, alive = psutil.wait_procs(processes, timeout=5)
-                errors = [f"PID {process.pid}: 进程结束超时" for process in alive]
+            errors = self._stop_codex_process_rows(process_rows, wait_for_exit=automatic)
         except (OSError, psutil.Error) as exc:
             errors = [str(exc)]
         if errors:
             messagebox.showerror("结束进程失败", "\n".join(errors))
             return False
         return True
+
+    def _stop_codex_process_rows(self, process_rows: list[CodexProcessRow], *, wait_for_exit: bool) -> list[str]:
+        process_ids = [row.pid for row in process_rows]
+        item_depths = {str(pid): 0 for pid in process_ids}
+        processes: dict[int, psutil.Process] = {}
+        if wait_for_exit:
+            pending_rows = list(process_rows)
+            while pending_rows:
+                row = pending_rows.pop()
+                pending_rows.extend(row.children)
+                if row.pid not in processes:
+                    try:
+                        processes[row.pid] = psutil.Process(row.pid)
+                    except psutil.NoSuchProcess:
+                        continue
+            process_ids = [pid for pid in process_ids if pid in processes]
+        errors = self._kill_process_ids(process_ids, item_depths)
+        if wait_for_exit and processes:
+            _, alive = psutil.wait_procs(processes.values(), timeout=5)
+            if not alive:
+                return []
+            errors.extend(f"PID {process.pid}: 进程结束超时" for process in alive)
+        return errors
 
     def _set_timezone_launch_busy(self, busy: bool) -> None:
         for button in self._launch_buttons.values():
