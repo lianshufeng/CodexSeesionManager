@@ -387,10 +387,11 @@ class ProxyWindow:
         self._upstream_entry.bind("<FocusOut>", self._on_upstream_proxy_edited)
         self._upstream_entry.bind("<Return>", self._on_upstream_proxy_edited)
 
-        ttk.Checkbutton(
+        self._timezone_override_check = ttk.Checkbutton(
             upstream_row, text="时区覆盖", variable=self.timezone_override_var,
             command=self._on_timezone_edited,
-        ).pack(side="left", padx=(16, 0))
+        )
+        self._timezone_override_check.pack(side="left", padx=(16, 0))
         self._timezone_combo = ttk.Combobox(
             upstream_row, textvariable=self.timezone_name_var, values=COMMON_TIMEZONES, width=23,
             state=tk.NORMAL if self.timezone_override_var.get() else tk.DISABLED,
@@ -401,10 +402,11 @@ class ProxyWindow:
         self._timezone_combo.bind("<Return>", self._on_timezone_edited)
         self._bind_widget_tooltip(self._timezone_combo, "覆盖模型时区。")
 
-        ttk.Checkbutton(
+        self._language_override_check = ttk.Checkbutton(
             upstream_row, text="语言覆盖", variable=self.language_override_var,
             command=self._on_timezone_edited,
-        ).pack(side="left", padx=(16, 0))
+        )
+        self._language_override_check.pack(side="left", padx=(16, 0))
         self._language_combo = ttk.Combobox(
             upstream_row, textvariable=self.language_name_var, values=COMMON_LANGUAGES, width=10,
             state=tk.NORMAL if self.language_override_var.get() else tk.DISABLED,
@@ -1018,6 +1020,18 @@ class ProxyWindow:
         if self._quota_warmup_check is not None:
             self._quota_warmup_check.configure(state=state)
             self._configure_quota_warmup()
+        if hasattr(self, "_timezone_override_check"):
+            self._timezone_override_check.configure(state=state)
+        if hasattr(self, "_language_override_check"):
+            self._language_override_check.configure(state=state)
+        if self._is_relay_active():
+            self._timezone_combo.configure(state=tk.DISABLED)
+            self._language_combo.configure(state=tk.DISABLED)
+        else:
+            self._timezone_combo.configure(
+                state=tk.NORMAL if self.timezone_override_var.get() else tk.DISABLED)
+            self._language_combo.configure(
+                state=tk.NORMAL if self.language_override_var.get() else tk.DISABLED)
         if self._is_relay_active():
             self._token_speed_var.set(_IDLE_TOKEN_SPEED_TEXT)
             self._last_model_refresh_token = ""
@@ -5049,10 +5063,12 @@ del "%~f0" >nul 2>nul
         if automatic and not Path(row.path).exists():
             self._service_status_var.set(f"自动启动失败：找不到文件 {row.path}")
             return
-        if not self.timezone_override_var.get() and not self.language_override_var.get():
+        if self._is_relay_active() or (not self.timezone_override_var.get() and not self.language_override_var.get()):
             if self._timezone_proxies:
-                messagebox.showwarning("需要重新启动", "请完全退出已启用覆盖的实例并停止服务器，再启动新的实例。")
-                return
+                if not self._is_relay_active():
+                    messagebox.showwarning("需要重新启动", "请完全退出已启用覆盖的实例并停止服务器，再启动新的实例。")
+                    return
+                self._stop_timezone_proxies()
             if self._confirm_codex_relaunch(automatic=automatic):
                 try:
                     self._launch_codex_process(row)
