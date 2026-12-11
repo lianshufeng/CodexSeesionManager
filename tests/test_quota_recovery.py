@@ -68,6 +68,32 @@ class QuotaRecoveryAcceptance(unittest.TestCase):
         self.service.correction_finished()
         self.send.assert_called_once_with("thread-1")
 
+    def test_goal_can_recover_on_each_new_failed_turn_without_waiting_for_output(self):
+        thread_id = "thread-1"
+        requests = []
+
+        def request(method, params, *, guard):
+            self.assertTrue(guard())
+            requests.append(method)
+            reply = Future()
+            status = "paused" if method == "thread/goal/get" else "active"
+            reply.set_result({"result": {"goal": {"threadId": thread_id, "status": status}}})
+            return reply
+
+        service = QuotaRecoveryService(Mock(), lambda thread: service.continue_after_quota_error(
+            thread, request, Mock(), lambda run: run(), lambda: True,
+        ), Mock())
+        service.set_enabled(True)
+        service.observe(failed_turn())
+        service.correction_finished()
+        service.observe({"method": "turn/started", "params": {"threadId": thread_id, "turnId": "turn-2"}})
+        service.observe(failed_turn())
+        service.correction_finished()
+        self.assertEqual(requests, ["thread/goal/get", "thread/goal/set"])
+        service.observe(failed_turn(turn_id="turn-2"))
+        service.correction_finished()
+        self.assertEqual(requests, ["thread/goal/get", "thread/goal/set"] * 2)
+
     def test_rate_limit_recovers_once_when_notification_is_missing(self):
         callbacks = deque()
         pending_reply, failed_reply = Future(), Future()
@@ -651,19 +677,21 @@ class CorrectTrafficUiAcceptance(unittest.TestCase):
         ])
         self.window.quota_recovery_service._log.assert_any_call("目标恢复后已观察到新轮次开始", thread_id)
 
-    def test_paused_goal_or_disabled_switch_leaves_goal_unchanged(self):
+    def test_paused_goal_is_resumed_only_when_auto_retry_is_enabled(self):
         for enabled in (True, False):
             with self.subTest(enabled=enabled):
-                reply = Future()
-                request = Mock(return_value=reply)
+                queried, changed = Future(), Future()
+                request = Mock(side_effect=[queried, changed])
                 self.window._app_server_mqtt = SimpleNamespace(request=request)
                 service = self.window.quota_recovery_service
                 service.set_enabled(enabled)
                 self.window._continue_after_quota_error("thread-1")
-                reply.set_result({"result": {"goal": {"threadId": "thread-1", "status": "paused"}}})
+                queried.set_result({"result": {"goal": {"threadId": "thread-1", "status": "paused"}}})
                 self.window._drain_ui_queue()
                 self.assertEqual([call.args[0] for call in request.call_args_list],
-                                 ["thread/goal/get"] if enabled else [])
+                                 ["thread/goal/get", "thread/goal/set"] if enabled else [])
+                if enabled:
+                    self.assertEqual(request.call_args.args[1], {"threadId": "thread-1", "status": "active"})
 
     def test_disabling_retry_while_goal_query_is_pending_cancels_recovery(self):
         reply = Future()
