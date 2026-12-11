@@ -19,6 +19,13 @@ class _FailoverEpisode:
     starting: bool = False
 
 
+@dataclass
+class _GoalRecovery:
+    activating: bool = False
+    started: bool = False
+    active: bool = False
+
+
 class QuotaRecoveryService:
     """额度不足时触发矫正，在按钮倒计时结束后恢复一次执行。"""
 
@@ -31,6 +38,7 @@ class QuotaRecoveryService:
         self._handled = deque(maxlen=2048)
         self._continued: set[str] = set()
         self._checks: dict[str, tuple[str, object]] = {}
+        self._goal_recoveries: dict[str, _GoalRecovery] = {}
         self._failovers: dict[str, tuple[str, object]] = {}
         self._episodes: OrderedDict[str, _FailoverEpisode] = OrderedDict()
 
@@ -40,6 +48,7 @@ class QuotaRecoveryService:
             self.pending.clear()
             self._continued.clear()
             self._checks.clear()
+            self._goal_recoveries.clear()
             self._failovers.clear()
             self._episodes.clear()
 
@@ -222,6 +231,7 @@ class QuotaRecoveryService:
             return
         if direction == "input" or method in {"thread/closed", "thread/archived", "thread/deleted"}:
             self.pending.discard(thread_id)
+            self._goal_recoveries.pop(thread_id, None)
             self._continued.discard(thread_id)
             self._cancel_check(thread_id)
             self._failovers.pop(thread_id, None)
@@ -240,6 +250,15 @@ class QuotaRecoveryService:
         if failover and method == "turn/started" and turn_id != failover[0]:
             self._failovers.pop(thread_id, None)
         if method == "turn/started":
+            recovery = self._goal_recoveries.get(thread_id)
+            if recovery is not None:
+                if recovery.activating:
+                    recovery.started = True
+                    if recovery.active:
+                        self._goal_recoveries.pop(thread_id, None)
+                        self._log("目标恢复后已观察到新轮次开始", thread_id)
+                else:
+                    self._goal_recoveries.pop(thread_id, None)
             episode = self._episodes.get(thread_id)
             if episode and episode.starting:
                 episode.resumed_turn = turn_id
@@ -285,3 +304,73 @@ class QuotaRecoveryService:
         for thread_id in pending:
             self._continued.add(thread_id)
             self._send(thread_id)
+
+    def continue_after_quota_error(self, thread_id, request, schedule, post, is_open) -> None:
+        if not self.enabled or not is_open() or thread_id in self._goal_recoveries:
+            return
+        recovery = self._goal_recoveries[thread_id] = _GoalRecovery()
+        params = {"threadId": thread_id}
+
+        def valid():
+            return self.enabled and is_open() and self._goal_recoveries.get(thread_id) is recovery
+
+        def finish(message):
+            self._goal_recoveries.pop(thread_id, None)
+            self._log(message, thread_id)
+
+        def send(method, payload, receive):
+            future = request(method, payload, guard=(
+                valid if method == "thread/goal/get" else lambda: valid() and not recovery.started
+            ))
+            future.add_done_callback(lambda reply: post(lambda: deliver(reply, receive)))
+
+        def deliver(reply, receive):
+            if valid():
+                if reply.cancelled():
+                    finish("自动恢复已停止：App Server 请求已取消")
+                else:
+                    receive(reply.result())
+
+        def goal_from(reply):
+            result = reply.get("result")
+            return result.get("goal") if isinstance(result, dict) else None
+
+        def confirm(reply, *, rechecked=False):
+            goal = goal_from(reply)
+            if isinstance(goal, dict) and goal.get("threadId") == thread_id and goal.get("status") == "active":
+                recovery.active = True
+                self._log("目标已恢复为执行状态", thread_id)
+                if recovery.started:
+                    finish("目标恢复后已观察到新轮次开始")
+                else:
+                    schedule(10000, lambda: valid() and finish("目标已恢复，10 秒内未观察到新轮次"))
+            elif reply.get("deliveryUnknown") and not rechecked:
+                send("thread/goal/get", params, lambda result: confirm(result, rechecked=True))
+            else:
+                finish("自动恢复已停止：未确认目标已恢复，请检查目标状态")
+
+        def continue_turn(reply):
+            if reply.get("error"):
+                finish("自动恢复已停止：恢复轮次请求失败")
+            else:
+                finish("已请求恢复执行")
+
+        def inspect(reply):
+            result = reply.get("result")
+            if not isinstance(result, dict) or "goal" not in result:
+                finish("自动恢复已停止：无法查询目标状态，请检查 App Server 连接和目标状态")
+                return
+            goal = goal_from(reply)
+            if goal is None:
+                send("turn/start", {**params, "input": []}, continue_turn)
+            elif not isinstance(goal, dict) or goal.get("threadId") != thread_id:
+                finish("自动恢复已停止：目标与当前会话不匹配")
+            elif goal.get("status") == "paused":
+                finish("自动恢复已停止：目标已暂停，请在 Codex 中点击「恢复目标」")
+            elif goal.get("status") == "usageLimited":
+                recovery.activating = True
+                send("thread/goal/set", {**params, "status": "active"}, confirm)
+            else:
+                finish("自动恢复已停止：仅自动恢复额度受限的目标，请检查当前目标状态")
+
+        send("thread/goal/get", params, inspect)

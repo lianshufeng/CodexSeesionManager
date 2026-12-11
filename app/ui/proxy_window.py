@@ -1300,16 +1300,10 @@ class ProxyWindow:
             self._post_ui(lambda: self._service_status_var.set(message))
 
     def _continue_after_quota_error(self, thread_id: str) -> None:
-        future = self._app_server_mqtt.request(
-            "turn/start", {"threadId": thread_id, "input": []},
-            guard=lambda: self.quota_recovery_service.enabled and not self._closing,
+        self.quota_recovery_service.continue_after_quota_error(
+            thread_id, self._app_server_mqtt.request, self.root.after, self._post_ui,
+            lambda: not self._closing,
         )
-
-        def report(result) -> None:
-            error = result.result().get("error")
-            self._log_quota_recovery(f"恢复执行失败：{error}" if error else "已请求恢复执行", thread_id)
-
-        future.add_done_callback(report)
 
     def _observe_quota_recovery_protocol(self, message, direction):
         if self.quota_recovery_service.accepts_protocol_event(message):

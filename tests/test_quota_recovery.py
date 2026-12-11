@@ -618,13 +618,82 @@ class CorrectTrafficUiAcceptance(unittest.TestCase):
 
     def test_resume_submits_empty_input_without_a_user_message(self):
         reply = Future()
-        reply.set_result({"result": {"turn": {"id": "resumed-turn"}}})
+        reply.set_result({"result": {"goal": None}})
         self.window._app_server_mqtt = Mock()
         self.window._app_server_mqtt.request.return_value = reply
-        self.window._log_quota_recovery = Mock()
         self.window._continue_after_quota_error("thread-1")
+        self.window._drain_ui_queue()
         args, _options = self.window._app_server_mqtt.request.call_args
         self.assertEqual(args, ("turn/start", {"threadId": "thread-1", "input": []}))
+
+    def test_goal_recovery_uses_app_server_without_starting_another_turn(self):
+        thread_id = "thread-1"
+        goal = {"threadId": thread_id, "status": "usageLimited"}
+        request = Mock()
+        queried, changed = Future(), Future()
+        request.side_effect = [queried, changed]
+        self.window._app_server_mqtt = SimpleNamespace(request=request)
+        self.window.quota_recovery_service._send = self.window._continue_after_quota_error
+        self.window.quota_recovery_service.observe(failed_turn())
+        self.wait_refresh()
+        self.window.root.after_cancel(self.window._correct_traffic_after_id)
+        self.window._update_correct_traffic_countdown(0)
+        queried.set_result({"result": {"goal": goal}})
+        self.window._drain_ui_queue()
+        self.window.quota_recovery_service.observe({
+            "method": "turn/started", "params": {"threadId": thread_id, "turn": {"id": "new-turn"}},
+        })
+        changed.set_result({"result": {"goal": {**goal, "status": "active"}}})
+        self.window._drain_ui_queue()
+        self.assertEqual([call.args for call in request.call_args_list], [
+            ("thread/goal/get", {"threadId": thread_id}),
+            ("thread/goal/set", {"threadId": thread_id, "status": "active"}),
+        ])
+        self.window.quota_recovery_service._log.assert_any_call("目标恢复后已观察到新轮次开始", thread_id)
+
+    def test_paused_goal_or_disabled_switch_leaves_goal_unchanged(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                reply = Future()
+                request = Mock(return_value=reply)
+                self.window._app_server_mqtt = SimpleNamespace(request=request)
+                service = self.window.quota_recovery_service
+                service.set_enabled(enabled)
+                self.window._continue_after_quota_error("thread-1")
+                reply.set_result({"result": {"goal": {"threadId": "thread-1", "status": "paused"}}})
+                self.window._drain_ui_queue()
+                self.assertEqual([call.args[0] for call in request.call_args_list],
+                                 ["thread/goal/get"] if enabled else [])
+
+    def test_disabling_retry_while_goal_query_is_pending_cancels_recovery(self):
+        reply = Future()
+        request = Mock(return_value=reply)
+        self.window._app_server_mqtt = SimpleNamespace(request=request)
+        self.window._continue_after_quota_error("thread-1")
+        self.window.quota_recovery_service.set_enabled(False)
+        self.window.quota_recovery_service.set_enabled(True)
+        reply.set_result({"result": {"goal": {"threadId": "thread-1", "status": "usageLimited"}}})
+        self.window._drain_ui_queue()
+        request.assert_called_once()
+
+    def test_uncertain_goal_activation_rechecks_without_resubmitting(self):
+        thread_id = "thread-1"
+        replies = []
+        for payload in (
+            {"result": {"goal": {"threadId": thread_id, "status": "usageLimited"}}},
+            {"error": {"message": "timeout"}, "deliveryUnknown": True},
+            {"result": {"goal": {"threadId": thread_id, "status": "active"}}},
+        ):
+            reply = Future()
+            reply.set_result(payload)
+            replies.append(reply)
+        request = Mock(side_effect=replies)
+        self.window._app_server_mqtt = SimpleNamespace(request=request)
+        self.window._continue_after_quota_error(thread_id)
+        self.window._drain_ui_queue()
+        self.assertEqual([call.args[0] for call in request.call_args_list],
+                         ["thread/goal/get", "thread/goal/set", "thread/goal/get"])
+        self.window.quota_recovery_service._log.assert_any_call("目标已恢复为执行状态", thread_id)
 
 
 if __name__ == "__main__":
