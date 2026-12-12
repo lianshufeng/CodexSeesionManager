@@ -3114,6 +3114,7 @@ del "%~f0" >nul 2>nul
         try:
             self.low_price_account_service.start_refresh_cycle(proxy_url)
             items_by_product_id: dict[str, LowPriceAccount] = {}
+            access_denied = False
             with ThreadPoolExecutor(max_workers=10) as executor:
                 html_futures = [
                     executor.submit(self.low_price_account_service.fetch_accounts, proxy_url, page=page)
@@ -3125,10 +3126,18 @@ del "%~f0" >nul 2>nul
                 ]
                 wait(html_futures + catalog_futures)
                 for future in html_futures + catalog_futures:
-                    for item in future.result():
+                    try:
+                        page_items = future.result()
+                    except HTTPError as exc:
+                        if exc.code != 403:
+                            raise
+                        exc.close()
+                        access_denied = True
+                        continue
+                    for item in page_items:
                         items_by_product_id.setdefault(item.product_id, item)
             items = list(items_by_product_id.values())
-            error = ""
+            error = "商品来源拒绝访问（HTTP 403），未能加载商品。" if access_denied and not items else ""
         except Exception as exc:
             items = []
             error = str(exc)
