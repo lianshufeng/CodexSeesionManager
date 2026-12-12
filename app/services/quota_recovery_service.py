@@ -37,7 +37,7 @@ class QuotaRecoveryService:
         self.pending: set[str] = set()
         self._handled = deque(maxlen=2048)
         self._continued: set[str] = set()
-        self._checks: dict[str, tuple[str, object]] = {}
+        self._checks: dict[str, tuple[str, bool, object]] = {}
         self._goal_recoveries: dict[str, _GoalRecovery] = {}
         self._failovers: dict[str, tuple[str, object]] = {}
         self._episodes: OrderedDict[str, _FailoverEpisode] = OrderedDict()
@@ -70,18 +70,24 @@ class QuotaRecoveryService:
             "usage limit reached", "额度不足", "额度已用完", "已达到使用上限", "已达到用量上限",
         ))
 
-    def check_rate_limit(self, thread_id, turn_id, request, schedule, post) -> None:
+    def check_rate_limit(self, thread_id, turn_id, request, schedule, post, *, has_candidate=None) -> None:
         if (not self.enabled or thread_id in self.pending or thread_id in self._continued
                 or (thread_id, turn_id) in self._handled):
             return
         existing = self._checks.get(thread_id)
-        if existing and existing[0] == turn_id:
+        waiting_for_account = has_candidate is not None
+        if existing and existing[0] == turn_id and (existing[1] or not waiting_for_account):
             return
-        check = (turn_id, object())
+        check = (turn_id, waiting_for_account, object())
         self._checks[thread_id] = check
+        if has_candidate is not None:
+            self._log(f"自动负载无可用账号，等待账号恢复，轮次 {turn_id}", thread_id)
 
         def query(remaining):
             if self._checks.get(thread_id) != check:
+                return
+            if has_candidate is not None and not has_candidate():
+                schedule(5000, lambda: query(remaining))
                 return
             future = request("thread/turns/list", {"threadId": thread_id, "limit": 1, "itemsView": "notLoaded"})
             future.add_done_callback(lambda reply: post(lambda: receive(reply.result(), remaining)))
@@ -95,12 +101,19 @@ class QuotaRecoveryService:
                 schedule(1000, lambda: query(remaining - 1))
                 return
             self._checks.pop(thread_id)
+            if has_candidate is not None:
+                if latest.get("id") == turn_id and latest.get("status") == "failed":
+                    self._handled.append((thread_id, turn_id))
+                    self._send(thread_id, after_no_candidates=True)
+                else:
+                    self._log(f"自动恢复已停止：无法确认原轮次因无可用账号而失败，轮次 {turn_id}", thread_id)
+                return
             if (latest.get("id") == turn_id and latest.get("status") == "failed"
                     and self.is_quota_error(latest.get("error"), allow_message=False)):
                 self._log("已通过 App Server 确认该轮次额度耗尽", thread_id)
                 self._queue_recovery(thread_id, turn_id)
 
-        schedule(1000, lambda: query(3))
+        schedule(1000, lambda: query(15 if waiting_for_account else 3))
 
     def recover_load_switch(self, thread_id, turn_id, request, schedule, post, has_backup, *,
                             stalled=False, failed_account="", prepare_backup=None):
@@ -229,7 +242,7 @@ class QuotaRecoveryService:
         thread_id = params.get("threadId")
         if not isinstance(thread_id, str) or not thread_id:
             return
-        if direction == "input" or method in {"thread/closed", "thread/archived", "thread/deleted"}:
+        if direction == "input" or method in {"thread/closed", "thread/archived", "thread/deleted", "thread/goal/cleared"}:
             self.pending.discard(thread_id)
             self._goal_recoveries.pop(thread_id, None)
             self._continued.discard(thread_id)
@@ -310,7 +323,8 @@ class QuotaRecoveryService:
             self._continued.add(thread_id)
             self._send(thread_id)
 
-    def continue_after_quota_error(self, thread_id, request, schedule, post, is_open) -> None:
+    def continue_after_quota_error(self, thread_id, request, schedule, post, is_open, *,
+                                   after_no_candidates=False, paused_candidate=None) -> None:
         if not self.enabled or not is_open() or thread_id in self._goal_recoveries:
             return
         recovery = self._goal_recoveries[thread_id] = _GoalRecovery()
@@ -366,14 +380,29 @@ class QuotaRecoveryService:
                 finish("自动恢复已停止：无法查询目标状态，请检查 App Server 连接和目标状态")
                 return
             goal = goal_from(reply)
+            if paused_candidate is not None and (not isinstance(goal, dict) or goal.get("status") != "paused"):
+                self._goal_recoveries.pop(thread_id, None)
+                return
             if goal is None:
                 send("turn/start", {**params, "input": []}, continue_turn)
             elif not isinstance(goal, dict) or goal.get("threadId") != thread_id:
                 finish("自动恢复已停止：目标与当前会话不匹配")
-            elif goal.get("status") in {"paused", "usageLimited"}:
+            elif (goal.get("status") in {"paused", "usageLimited"}
+                  or (after_no_candidates and goal.get("status") == "blocked")):
                 recovery.activating = True
                 send("thread/goal/set", {**params, "status": "active"}, confirm)
             else:
                 finish("自动恢复已停止：目标当前状态不支持自动恢复")
 
-        send("thread/goal/get", params, inspect)
+        def check_paused_goal():
+            if not valid():
+                return
+            if paused_candidate():
+                send("thread/goal/get", params, inspect)
+            else:
+                schedule(5000, check_paused_goal)
+
+        if paused_candidate is None:
+            send("thread/goal/get", params, inspect)
+        else:
+            schedule(1000, check_paused_goal)

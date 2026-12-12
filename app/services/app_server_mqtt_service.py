@@ -127,7 +127,7 @@ class AppServerMqttService:
         method = message.get('method')
         if self._protocol_callback is not None and (method in {
             'error', 'turn/started', 'turn/completed', 'turn/start', 'turn/steer', 'turn/interrupt',
-            'item/agentMessage/delta',
+            'item/agentMessage/delta', 'thread/goal/updated', 'thread/goal/cleared',
             'thread/archive', 'thread/delete', 'thread/closed', 'thread/archived', 'thread/deleted',
         } or (direction == 'input' and method in {'thread/goal/set', 'thread/goal/clear'})):
             self._protocol_callback(message, direction)

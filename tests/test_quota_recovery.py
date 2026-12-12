@@ -68,6 +68,47 @@ class QuotaRecoveryAcceptance(unittest.TestCase):
         self.service.correction_finished()
         self.send.assert_called_once_with("thread-1")
 
+    def test_pause_notification_waits_then_rechecks_and_recovers_only_if_still_paused(self):
+        for state in ("paused", "active", "disabled"):
+            with self.subTest(state=state):
+                service = QuotaRecoveryService(Mock(), Mock(), Mock())
+                service.set_enabled(True)
+                timers = deque()
+                request = Mock()
+                queried, activated = Future(), Future()
+                request.side_effect = [queried, activated]
+                available = False
+                window = SimpleNamespace(
+                    quota_recovery_service=service, _closing=False, _post_ui=lambda run: run(),
+                    _app_server_mqtt=SimpleNamespace(request=request),
+                    root=SimpleNamespace(after=lambda delay, run: timers.append((delay, run))),
+                    _can_resume_paused_goal=lambda: available,
+                )
+                bridge = AppServerMqttService()
+                bridge.set_protocol_callback(lambda event, direction:
+                                             ProxyWindow._observe_quota_recovery_protocol(window, event, direction))
+                message = {"method": "thread/goal/updated", "params": {
+                    "threadId": "thread-1", "goal": {"status": "paused"},
+                }}
+                bridge._notify_protocol(message, "output")
+                bridge._notify_protocol(message, "output")
+                self.assertEqual(len(timers), 1)
+                delay, run = timers.popleft()
+                self.assertEqual(delay, 1000)
+                request.assert_not_called()
+                run()
+                delay, run = timers.popleft()
+                self.assertEqual(delay, 5000)
+                request.assert_not_called()
+                available = True
+                if state == "disabled":
+                    service.set_enabled(False)
+                run()
+                queried.set_result({"result": {"goal": {"threadId": "thread-1", "status": state}}})
+                expected = {"paused": ["thread/goal/get", "thread/goal/set"],
+                            "active": ["thread/goal/get"], "disabled": []}
+                self.assertEqual([call.args[0] for call in request.call_args_list], expected[state])
+
     def test_goal_can_recover_on_each_new_failed_turn_without_waiting_for_output(self):
         thread_id = "thread-1"
         requests = []
@@ -318,6 +359,68 @@ class AppServerBridgeAcceptance(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["deliveryUnknown"])
 
 class ProxyRateLimitAcceptance(unittest.TestCase):
+    def test_local_503_waits_for_an_account_and_recovers_blocked_goal(self):
+        thread_id, turn_id = str(uuid4()), str(uuid4())
+        scheduled = deque()
+        calls = []
+        available = False
+        turn_status = "failed"
+
+        def request(method, params, *, guard=None):
+            self.assertEqual(params["threadId"], thread_id)
+            self.assertTrue(guard is None or guard())
+            calls.append(method)
+            reply = Future()
+            result = {"data": [{"id": turn_id, "status": turn_status}]} if method == "thread/turns/list" else {
+                "goal": {"threadId": thread_id, "status": "blocked" if method == "thread/goal/get" else "active"},
+            }
+            reply.set_result({"result": result})
+            return reply
+
+        def schedule(_, callback):
+            scheduled.append(callback)
+
+        def send(thread, **options):
+            service.continue_after_quota_error(
+                thread, request, schedule, lambda run: run(), lambda: True, **options,
+            )
+
+        service = QuotaRecoveryService(Mock(), send, Mock())
+        service.set_enabled(True)
+        addon = ProxyLoggerAddon()
+        addon._round_robin_accounts = {}
+        addon._get_selected_auth = Mock(return_value=("", "", ""))
+        addon._track_flow = addon._cleanup_flows = Mock()
+
+        def report(event):
+            kind, thread, turn = event.split()
+            self.assertEqual(kind, "AUTOLOAD_NO_CANDIDATES")
+            service.check_rate_limit(thread, turn, request, schedule, lambda run: run(),
+                                     has_candidate=lambda: available)
+
+        addon._report_control_event = Mock(side_effect=report)
+        flow = SimpleNamespace(id="local-503", metadata={}, request=http.Request.make(
+            "POST", "https://chatgpt.com/backend-api/codex/responses", b'{"stream": true}',
+            {"authorization": "Bearer token-test", "x-codex-turn-metadata": json.dumps({
+                "thread_id": thread_id, "turn_id": turn_id,
+            })},
+        ))
+        addon.request(flow)
+        self.assertEqual(flow.response.status_code, 503)
+        self.assertEqual(json.loads(flow.response.content)["error"]["code"], "autoload_no_candidates")
+        addon._report_control_event.assert_called_once()
+        report(addon._report_control_event.call_args.args[0])
+        self.assertEqual(len(scheduled), 1)
+        scheduled.popleft()()
+        self.assertEqual(calls, [])
+        available = True
+        turn_status = "inProgress"
+        scheduled.popleft()()
+        self.assertEqual(calls, ["thread/turns/list"])
+        turn_status = "failed"
+        scheduled.popleft()()
+        self.assertEqual(calls, ["thread/turns/list", "thread/turns/list", "thread/goal/get", "thread/goal/set"])
+
     def test_cooldown_accumulates_until_a_miss_and_caps_at_one_hour(self):
         now = 0
         cooldown = AuthCooldownService(clock=lambda: now)

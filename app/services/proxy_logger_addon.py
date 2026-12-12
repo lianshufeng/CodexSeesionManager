@@ -818,6 +818,8 @@ class ProxyLoggerAddon:
             if is_model_upgrade or generates:
                 selected_token, selected_account_id = self._round_robin_auth(turn, reserve=generates)
                 if not selected_token:
+                    if turn_ids:
+                        self._report_control_event(" ".join((ProxyControlMessage.AUTOLOAD_NO_CANDIDATES, *turn_ids)))
                     flow.response = http.Response.make(503, b'{"error":{"code":"autoload_no_candidates"}}',
                                                        {"content-type": "application/json"})
                     return
@@ -1046,6 +1048,8 @@ class ProxyLoggerAddon:
                     turn, reserve=True, connected_token=None if turn_ids else token,
                 )
                 if token != selected_token:
+                    if not selected_token and turn_ids:
+                        self._report_control_event(" ".join((ProxyControlMessage.AUTOLOAD_NO_CANDIDATES, *turn_ids)))
                     if not self._close_http1_client(flow):
                         self._reset_flow_tcp_connection(flow)
                     self._log_model_request(flow, "local_abort", item.key, turn_ids, reason="round_robin_account")

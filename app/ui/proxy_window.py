@@ -1299,13 +1299,23 @@ class ProxyWindow:
         if message.startswith(("自动恢复已停止", "自动恢复成功")):
             self._post_ui(lambda: self._service_status_var.set(message))
 
-    def _continue_after_quota_error(self, thread_id: str) -> None:
+    def _continue_after_quota_error(self, thread_id: str, *, after_no_candidates=False) -> None:
         self.quota_recovery_service.continue_after_quota_error(
             thread_id, self._app_server_mqtt.request, self.root.after, self._post_ui,
-            lambda: not self._closing,
+            lambda: not self._closing, after_no_candidates=after_no_candidates,
         )
 
     def _observe_quota_recovery_protocol(self, message, direction):
+        if direction == "output" and message.get("method") == "thread/goal/updated":
+            params = message.get("params") or {}
+            goal = params.get("goal") or {}
+            thread_id = params.get("threadId")
+            if isinstance(thread_id, str) and thread_id and goal.get("status") == "paused":
+                self._post_ui(lambda: self.quota_recovery_service.continue_after_quota_error(
+                    thread_id, self._app_server_mqtt.request, self.root.after, self._post_ui,
+                    lambda: not self._closing, paused_candidate=self._can_resume_paused_goal,
+                ))
+            return
         if self.quota_recovery_service.accepts_protocol_event(message):
             self._post_ui(lambda: self.quota_recovery_service.observe(message, direction))
 
@@ -2241,6 +2251,11 @@ class ProxyWindow:
                         parts = payload.split()
                         if len(parts) == 4:
                             self._post_ui(lambda values=parts[1:]: self._recover_after_load_switch(*values, stalled=True))
+                        continue
+                    if payload.startswith(ProxyControlMessage.AUTOLOAD_NO_CANDIDATES + " "):
+                        parts = payload.split()
+                        if len(parts) == 3:
+                            self._post_ui(lambda values=parts[1:]: self._on_autoload_no_candidates(*values))
                         continue
                     if payload.startswith(ProxyControlMessage.MODEL_OUTPUT + " "):
                         parts = payload.split()
@@ -4405,6 +4420,17 @@ del "%~f0" >nul 2>nul
     def _load_cooldown_remaining(self, row):
         remaining = self._auth_cooldown.upstream_remaining if self._round_robin_enabled() else self._auth_cooldown.remaining
         return remaining(self._auth_cooldown.key(row))
+
+    def _can_resume_paused_goal(self):
+        if not self._round_robin_enabled():
+            return True
+        return bool(self._round_robin_rows(self.auth_sync_service.list_auth_rows()))
+
+    def _on_autoload_no_candidates(self, thread_id, turn_id):
+        self.quota_recovery_service.check_rate_limit(
+            thread_id, turn_id, self._app_server_mqtt.request, self.root.after, self._post_ui,
+            has_candidate=self._can_resume_paused_goal,
+        )
 
     def _on_auth_rate_limit(self, access_token, thread_id="", turn_id="", cause=""):
         rows = self.auth_sync_service.list_auth_rows()
