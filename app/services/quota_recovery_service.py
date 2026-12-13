@@ -156,7 +156,8 @@ class QuotaRecoveryService:
 
         def interrupted_reply(reply):
             if valid() and not reply.cancelled() and not reply.result().get("error"):
-                schedule(250, lambda: query(6, True))
+                # 中断确认后立即核对原轮次，避免桌面端刷新会话时丢失恢复任务。
+                query(6, True)
             else:
                 finish("中断请求失败或备选已变化")
 
@@ -242,26 +243,32 @@ class QuotaRecoveryService:
         thread_id = params.get("threadId")
         if not isinstance(thread_id, str) or not thread_id:
             return
+        failover = self._failovers.get(thread_id)
+
+        def cancel_failover():
+            if failover:
+                self._failovers.pop(thread_id, None)
+                self._log(f"结束原轮次跟踪：收到 {direction} {method}，原轮次 {failover[0]}", thread_id)
+
         if direction == "input" or method in {"thread/closed", "thread/archived", "thread/deleted", "thread/goal/cleared"}:
             self.pending.discard(thread_id)
             self._goal_recoveries.pop(thread_id, None)
             self._continued.discard(thread_id)
             self._cancel_check(thread_id)
-            self._failovers.pop(thread_id, None)
+            cancel_failover()
             self._episodes.pop(thread_id, None)
             return
         turn = params.get("turn") or {}
         if not isinstance(turn, dict):
             return
         turn_id = turn.get("id") or params.get("turnId")
-        failover = self._failovers.get(thread_id)
         if method == "item/agentMessage/delta":
             if failover and turn_id == failover[0]:
-                self._failovers.pop(thread_id)
+                cancel_failover()
                 self._episodes.pop(thread_id, None)
             return
         if failover and method == "turn/started" and turn_id != failover[0]:
-            self._failovers.pop(thread_id, None)
+            cancel_failover()
         if method == "turn/started":
             recovery = self._goal_recoveries.get(thread_id)
             if recovery is not None:
@@ -287,7 +294,7 @@ class QuotaRecoveryService:
             self.pending.discard(thread_id)
             self._continued.discard(thread_id)
             self._cancel_check(thread_id)
-            self._failovers.pop(thread_id, None)
+            cancel_failover()
             self._episodes.pop(thread_id, None)
             return
         error = turn.get("error") if method == "turn/completed" else params.get("error")

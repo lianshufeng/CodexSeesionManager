@@ -246,6 +246,29 @@ class QuotaRecoveryAcceptance(unittest.TestCase):
             self.assertEqual(sum(call.args[0] == "turn/start" for call in request.call_args_list), expected)
             self.assertFalse(any(call.args[0] == "turn/interrupt" for call in request.call_args_list))
 
+    def test_interrupt_ack_rechecks_immediately_and_respects_manual_stop(self):
+        for manual_stop in (False, True):
+            with self.subTest(manual_stop=manual_stop):
+                service = QuotaRecoveryService(self.correct, self.send, Mock())
+                service.set_enabled(True)
+                timers = deque()
+                running, interrupted, ack = Future(), Future(), Future()
+                running.set_result({"result": {"data": [{"id": "turn-a", "status": "inProgress"}]}})
+                ack.set_result({"result": {}})
+                request = Mock(side_effect=[running] * 4 + [ack, interrupted, ack])
+                service.recover_load_switch("thread-1", "turn-a", request,
+                                            lambda _, cb: timers.append(cb), lambda cb: cb(),
+                                            lambda: True, stalled=True)
+                for _ in range(4):
+                    timers.popleft()()
+                self.assertFalse(timers)
+                self.assertEqual(request.call_args.args[0], "thread/turns/list")
+                if manual_stop:
+                    service.observe({"method": "turn/interrupt", "params": {"threadId": "thread-1"}}, "input")
+                interrupted.set_result({"result": {"data": [{"id": "turn-a", "status": "interrupted"}]}})
+                starts = [call for call in request.call_args_list if call.args[0] == "turn/start"]
+                self.assertEqual(len(starts), 0 if manual_stop else 1)
+
     def test_manual_input_invalidates_queued_load_switch_interrupt(self):
         callbacks = deque()
         interrupt = Future()
