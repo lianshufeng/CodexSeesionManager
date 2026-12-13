@@ -68,46 +68,78 @@ class QuotaRecoveryAcceptance(unittest.TestCase):
         self.service.correction_finished()
         self.send.assert_called_once_with("thread-1")
 
-    def test_pause_notification_waits_then_rechecks_and_recovers_only_if_still_paused(self):
-        for state in ("paused", "active", "disabled"):
-            with self.subTest(state=state):
+    def test_pause_events_share_one_direct_resume_and_respect_user_actions(self):
+        for action in (None, "disabled", "turn/interrupt", "turn/start", "turn/steer",
+                       "thread/goal/clear", "thread/closed", "turn/started", "closing"):
+            with self.subTest(action=action):
                 service = QuotaRecoveryService(Mock(), Mock(), Mock())
                 service.set_enabled(True)
                 timers = deque()
-                request = Mock()
-                queried, activated = Future(), Future()
-                request.side_effect = [queried, activated]
-                available = False
+                request = Mock(return_value=Future())
                 window = SimpleNamespace(
                     quota_recovery_service=service, _closing=False, _post_ui=lambda run: run(),
                     _app_server_mqtt=SimpleNamespace(request=request),
                     root=SimpleNamespace(after=lambda delay, run: timers.append((delay, run))),
-                    _can_resume_paused_goal=lambda: available,
                 )
                 bridge = AppServerMqttService()
                 bridge.set_protocol_callback(lambda event, direction:
                                              ProxyWindow._observe_quota_recovery_protocol(window, event, direction))
-                message = {"method": "thread/goal/updated", "params": {
-                    "threadId": "thread-1", "goal": {"status": "paused"},
-                }}
-                bridge._notify_protocol(message, "output")
-                bridge._notify_protocol(message, "output")
+
+                def emit(method, direction="output", **params):
+                    bridge._notify_protocol({"method": method, "params": {"threadId": "t", **params}}, direction)
+
+                emit("thread/goal/updated", goal={"status": "paused"})
+                emit("thread/goal/cleared")
+                emit("turn/completed", turn={"status": "interrupted", "id": "old"})
                 self.assertEqual(len(timers), 1)
                 delay, run = timers.popleft()
                 self.assertEqual(delay, 1000)
                 request.assert_not_called()
-                run()
-                delay, run = timers.popleft()
-                self.assertEqual(delay, 5000)
-                request.assert_not_called()
-                available = True
-                if state == "disabled":
+                if action == "disabled":
                     service.set_enabled(False)
+                elif action == "closing":
+                    window._closing = True
+                elif action in {"thread/closed", "turn/started"}:
+                    emit(action, turn={"id": "new"})
+                elif action:
+                    emit(action, "input")
+                    emit("thread/goal/cleared")
                 run()
-                queried.set_result({"result": {"goal": {"threadId": "thread-1", "status": state}}})
-                expected = {"paused": ["thread/goal/get", "thread/goal/set"],
-                            "active": ["thread/goal/get"], "disabled": []}
-                self.assertEqual([call.args[0] for call in request.call_args_list], expected[state])
+                self.assertFalse(timers)
+                if action:
+                    request.assert_not_called()
+                else:
+                    self.assertEqual(request.call_args.args, ("turn/start", {"threadId": "t", "input": []}))
+                    guard = request.call_args.kwargs["guard"]
+                    self.assertTrue(guard())
+                    emit("thread/goal/cleared")
+                    self.assertFalse(timers)
+                    emit("turn/interrupt", "input")
+                    self.assertFalse(guard())
+
+    def test_late_interruption_does_not_resume_over_a_new_turn(self):
+        schedule = Mock()
+        self.service.observe({"method": "turn/started", "params": {"threadId": "t", "turn": {"id": "new"}}})
+        self.service.observe({"method": "turn/completed", "params": {
+            "threadId": "t", "turn": {"id": "old", "status": "interrupted"},
+        }}, request=Mock(), schedule=schedule, post=Mock())
+        schedule.assert_not_called()
+
+    def test_interrupted_threads_are_independent_and_manual_stop_blocks_late_clear(self):
+        timers = []
+        request = Mock(return_value=Future())
+        options = dict(request=request, schedule=lambda ms, run: timers.append(run), post=lambda cb: cb())
+        for thread in ("a", "b"):
+            self.service.observe({"method": "turn/completed", "params": {
+                "threadId": thread, "turn": {"id": "old", "status": "interrupted"},
+            }}, **options)
+        self.service.observe({"method": "turn/interrupt", "params": {"threadId": "a"}}, "input")
+        self.service.observe({"method": "thread/goal/cleared", "params": {"threadId": "a"}}, **options)
+        self.assertEqual(len(timers), 2)
+        for run in timers:
+            run()
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(request.call_args.args, ("turn/start", {"threadId": "b", "input": []}))
 
     def test_goal_can_recover_on_each_new_failed_turn_without_waiting_for_output(self):
         thread_id = "thread-1"
@@ -193,6 +225,7 @@ class QuotaRecoveryAcceptance(unittest.TestCase):
 
         for account in "abcde":
             turn_id = f"turn-{account}"
+            self.service.observe({"method": "turn/started", "params": {"threadId": "thread-1", "turnId": turn_id}})
             state.update(id=turn_id, status="inProgress")
             for _ in range(2):
                 self.service.recover_load_switch("thread-1", turn_id, request,
@@ -246,28 +279,34 @@ class QuotaRecoveryAcceptance(unittest.TestCase):
             self.assertEqual(sum(call.args[0] == "turn/start" for call in request.call_args_list), expected)
             self.assertFalse(any(call.args[0] == "turn/interrupt" for call in request.call_args_list))
 
-    def test_interrupt_ack_rechecks_immediately_and_respects_manual_stop(self):
-        for manual_stop in (False, True):
-            with self.subTest(manual_stop=manual_stop):
+    def test_interrupt_ack_and_goal_cleared_share_one_timer_in_either_order(self):
+        for ack_first in (False, True):
+            with self.subTest(ack_first=ack_first):
                 service = QuotaRecoveryService(self.correct, self.send, Mock())
                 service.set_enabled(True)
                 timers = deque()
-                running, interrupted, ack = Future(), Future(), Future()
+                running, ack = Future(), Future()
                 running.set_result({"result": {"data": [{"id": "turn-a", "status": "inProgress"}]}})
-                ack.set_result({"result": {}})
-                request = Mock(side_effect=[running] * 4 + [ack, interrupted, ack])
-                service.recover_load_switch("thread-1", "turn-a", request,
-                                            lambda _, cb: timers.append(cb), lambda cb: cb(),
+                request = Mock(side_effect=[running] * 4 + [ack, Future()])
+                schedule = lambda ms, cb: timers.append((ms, cb))
+                service.recover_load_switch("thread-1", "turn-a", request, schedule, lambda cb: cb(),
                                             lambda: True, stalled=True)
                 for _ in range(4):
-                    timers.popleft()()
+                    timers.popleft()[1]()
+                self.assertEqual(request.call_args.args[0], "turn/interrupt")
+                if ack_first:
+                    ack.set_result({"result": {}})
+                service.observe({"method": "thread/goal/cleared", "params": {"threadId": "thread-1"}},
+                                request=request, schedule=schedule, post=lambda cb: cb())
+                if not ack_first:
+                    ack.set_result({"result": {}})
+                self.assertEqual(request.call_count, 5)
+                delay, run = timers.popleft()
+                self.assertEqual(delay, 1000)
+                run()
                 self.assertFalse(timers)
-                self.assertEqual(request.call_args.args[0], "thread/turns/list")
-                if manual_stop:
-                    service.observe({"method": "turn/interrupt", "params": {"threadId": "thread-1"}}, "input")
-                interrupted.set_result({"result": {"data": [{"id": "turn-a", "status": "interrupted"}]}})
-                starts = [call for call in request.call_args_list if call.args[0] == "turn/start"]
-                self.assertEqual(len(starts), 0 if manual_stop else 1)
+                self.assertEqual(request.call_count, 6)
+                self.assertEqual(request.call_args.args, ("turn/start", {"threadId": "thread-1", "input": []}))
 
     def test_manual_input_invalidates_queued_load_switch_interrupt(self):
         callbacks = deque()
@@ -763,7 +802,7 @@ class CorrectTrafficUiAcceptance(unittest.TestCase):
         frame({"type": "error", "error": {"code": "server_is_overloaded"}}, False)
         self.assertEqual(window._get_auto_load_target_access_token(), "token-b")
         self.assertGreater(window._auth_cooldown.remaining("account-a"), 0)
-        window.root.after(5000, window.root.quit)
+        window.root.after(6200, window.root.quit)
         window.root.mainloop()
         self.assertEqual(writes, ["turn/interrupt", "turn/start"])
         self.assertFalse(window._manual_proxy_kill_pending)

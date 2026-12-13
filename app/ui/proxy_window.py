@@ -536,7 +536,7 @@ class ProxyWindow:
         self._auto_retry_check.pack(side="left", padx=(8, 0))
         self._bind_widget_tooltip(
             self._auto_retry_check,
-            "自动重试容量错误。远程服务已连接时，额度不足会触发矫正流量，并在 5 秒倒计时结束后恢复执行。",
+            "收到暂停通知后等待 1 秒自动继续。远程服务已连接时，额度不足会触发矫正流量，并在 5 秒倒计时结束后恢复执行。",
         )
         quota_warmup_check = ttk.Checkbutton(
             auth_options,
@@ -1306,18 +1306,11 @@ class ProxyWindow:
         )
 
     def _observe_quota_recovery_protocol(self, message, direction):
-        if direction == "output" and message.get("method") == "thread/goal/updated":
-            params = message.get("params") or {}
-            goal = params.get("goal") or {}
-            thread_id = params.get("threadId")
-            if isinstance(thread_id, str) and thread_id and goal.get("status") == "paused":
-                self._post_ui(lambda: self.quota_recovery_service.continue_after_quota_error(
-                    thread_id, self._app_server_mqtt.request, self.root.after, self._post_ui,
-                    lambda: not self._closing, paused_candidate=self._can_resume_paused_goal,
-                ))
-            return
         if self.quota_recovery_service.accepts_protocol_event(message):
-            self._post_ui(lambda: self.quota_recovery_service.observe(message, direction))
+            self._post_ui(lambda: self.quota_recovery_service.observe(
+                message, direction, request=self._app_server_mqtt.request, schedule=self.root.after,
+                post=self._post_ui, is_open=lambda: not self._closing,
+            ))
 
     def _persist_config(self) -> None:
         try:

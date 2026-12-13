@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from time import monotonic
 
@@ -39,7 +40,10 @@ class QuotaRecoveryService:
         self._continued: set[str] = set()
         self._checks: dict[str, tuple[str, bool, object]] = {}
         self._goal_recoveries: dict[str, _GoalRecovery] = {}
-        self._failovers: dict[str, tuple[str, object]] = {}
+        self._failovers: dict[str, tuple[str, Callable]] = {}
+        self._pauses: dict[str, object] = {}
+        self._latest_turns: OrderedDict[str, str] = OrderedDict()
+        self._manual_stops: set[str] = set()
         self._episodes: OrderedDict[str, _FailoverEpisode] = OrderedDict()
 
     def set_enabled(self, enabled: bool) -> None:
@@ -50,6 +54,9 @@ class QuotaRecoveryService:
             self._checks.clear()
             self._goal_recoveries.clear()
             self._failovers.clear()
+            self._pauses.clear()
+            self._latest_turns.clear()
+            self._manual_stops.clear()
             self._episodes.clear()
 
     @staticmethod
@@ -72,6 +79,7 @@ class QuotaRecoveryService:
 
     def check_rate_limit(self, thread_id, turn_id, request, schedule, post, *, has_candidate=None) -> None:
         if (not self.enabled or thread_id in self.pending or thread_id in self._continued
+                or thread_id in self._pauses or thread_id in self._manual_stops
                 or (thread_id, turn_id) in self._handled):
             return
         existing = self._checks.get(thread_id)
@@ -119,7 +127,8 @@ class QuotaRecoveryService:
                             stalled=False, failed_account="", prepare_backup=None):
         key = (thread_id, turn_id)
         if (not self.enabled or key in self._handled or thread_id in self.pending
-                or thread_id in self._continued or thread_id in self._failovers):
+                or thread_id in self._continued or thread_id in self._failovers
+                or thread_id in self._pauses or thread_id in self._manual_stops):
             return
         episode = self._episodes.get(thread_id)
         if episode is None:
@@ -134,11 +143,23 @@ class QuotaRecoveryService:
         if (prepare_backup is not None and not prepare_backup(frozenset(episode.accounts))) or not has_backup():
             self._log(f"自动恢复已停止：没有未尝试的可用备选账号，轮次 {turn_id}", thread_id)
             return
-        check = (turn_id, object())
+
+        def resume(guard=None):
+            if self._failovers.get(thread_id) != check or key in self._handled:
+                return
+            self._handled.append(key)
+            episode.attempts += 1
+            episode.starting = True
+            episode.resumed_turn = ""
+            future = request("turn/start", {"threadId": thread_id, "input": []}, guard=guard or valid)
+            future.add_done_callback(lambda result: post(lambda: started(result)))
+
+        check = (turn_id, resume)
         self._failovers[thread_id] = check
 
         def valid():
             return (self._failovers.get(thread_id) == check and self._episodes.get(thread_id) is episode
+                    and thread_id not in self._pauses
                     and monotonic() - episode.started < _FAILOVER_WINDOW_SECONDS and has_backup())
 
         def finish(reason=""):
@@ -147,17 +168,20 @@ class QuotaRecoveryService:
                 if reason:
                     self._log(f"自动恢复已停止：{reason}，轮次 {turn_id}", thread_id)
 
-        def query(remaining, interrupted=False):
+        def query(remaining):
+            if thread_id in self._pauses:
+                return
             if not valid():
                 finish("备选账号或恢复时限已变化")
                 return
             future = request("thread/turns/list", {"threadId": thread_id, "limit": 1, "itemsView": "notLoaded"})
-            future.add_done_callback(lambda reply: post(lambda: receive(reply, remaining, interrupted)))
+            future.add_done_callback(lambda reply: post(lambda: receive(reply, remaining)))
 
         def interrupted_reply(reply):
-            if valid() and not reply.cancelled() and not reply.result().get("error"):
-                # 中断确认后立即核对原轮次，避免桌面端刷新会话时丢失恢复任务。
-                query(6, True)
+            if self._failovers.get(thread_id) != check or thread_id in self._pauses:
+                return
+            if not reply.cancelled() and not reply.result().get("error"):
+                self._schedule_pause(thread_id, turn_id, request, schedule, post)
             else:
                 finish("中断请求失败或备选已变化")
 
@@ -170,9 +194,13 @@ class QuotaRecoveryService:
                 finish()
             else:
                 episode.starting = False
+                if self._failovers.get(thread_id) == check:
+                    self._pauses.pop(thread_id, None)
                 finish("继续请求失败")
 
-        def receive(reply, remaining, interrupted):
+        def receive(reply, remaining):
+            if thread_id in self._pauses:
+                return
             if not valid() or reply.cancelled():
                 finish("备选账号或查询状态已变化")
                 return
@@ -189,27 +217,59 @@ class QuotaRecoveryService:
             error = latest.get("error") or {}
             if status == "inProgress":
                 if remaining:
-                    schedule(1000, lambda: query(remaining - 1, interrupted))
-                elif stalled and not interrupted:
+                    schedule(1000, lambda: query(remaining - 1))
+                elif stalled:
                     self._log(f"负载已切换，正在中断超时轮次 {turn_id}", thread_id)
                     future = request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, guard=valid)
                     future.add_done_callback(lambda result: post(lambda: interrupted_reply(result)))
                 else:
                     finish("轮次仍在运行，未满足定向中断条件")
                 return
-            if ((interrupted and status == "interrupted") or
-                    (status == "failed" and isinstance(error, dict) and not self.is_quota_error(error, allow_message=False)
-                     and (error.get("codexErrorInfo") == "rateLimitExceeded" or is_rate_limit({"error": error})))):
-                self._handled.append(key)
-                episode.attempts += 1
-                episode.starting = True
-                episode.resumed_turn = ""
-                future = request("turn/start", {"threadId": thread_id, "input": []}, guard=valid)
-                future.add_done_callback(lambda result: post(lambda: started(result)))
+            if (status == "failed" and isinstance(error, dict) and not self.is_quota_error(error, allow_message=False)
+                    and (error.get("codexErrorInfo") == "rateLimitExceeded" or is_rate_limit({"error": error}))):
+                resume()
             else:
                 finish(f"轮次状态 {status} 不满足继续条件")
 
         schedule(1000, lambda: query(3))
+
+    def _schedule_pause(self, thread_id, turn_id, request, schedule, post, is_open=lambda: True):
+        # 同一轮次可能先后收到中断回执、暂停和目标清除通知。
+        failover = self._failovers.get(thread_id)
+        if failover:
+            if turn_id and turn_id != failover[0]:
+                return
+            turn_id = failover[0]
+        if (not self.enabled or thread_id in self._manual_stops or thread_id in self._pauses
+                or thread_id in self._goal_recoveries
+                or (turn_id and self._latest_turns.get(thread_id, turn_id) != turn_id)
+                or (turn_id and (thread_id, turn_id) in self._handled)):
+            return
+        self._checks.pop(thread_id, None)
+        self.pending.discard(thread_id)
+        token = self._pauses[thread_id] = object()
+
+        def valid():
+            return self.enabled and is_open() and self._pauses.get(thread_id) is token
+
+        def done(reply):
+            if valid() and (reply.cancelled() or reply.result().get("error")):
+                self._pauses.pop(thread_id)
+                self._log("自动恢复已停止：继续请求失败", thread_id)
+
+        def resume():
+            if not valid():
+                return
+            if failover:
+                failover[1](valid)
+                return
+            if turn_id:
+                self._handled.append((thread_id, turn_id))
+            future = request("turn/start", {"threadId": thread_id, "input": []}, guard=valid)
+            future.add_done_callback(lambda reply: post(lambda: done(reply)))
+
+        self._log("收到暂停通知，1 秒后继续执行", thread_id)
+        schedule(1000, resume)
 
     def _cancel_check(self, thread_id: str) -> None:
         check = self._checks.pop(thread_id, None)
@@ -221,12 +281,13 @@ class QuotaRecoveryService:
             return True
         params = message.get("params") or {}
         thread_id = params.get("threadId") if isinstance(params, dict) else None
-        return isinstance(thread_id, str) and thread_id in self._failovers
+        return isinstance(thread_id, str) and (thread_id in self._failovers or thread_id in self._pauses)
 
     def observe_model_progress(self, thread_id, turn_id, account_label):
         episode = self._episodes.get(thread_id)
         failover = self._failovers.get(thread_id)
         if failover and failover[0] == turn_id:
+            self._pauses.pop(thread_id, None)
             self._failovers.pop(thread_id)
             self._episodes.pop(thread_id, None)
             self._log(f"原轮次已有模型输出，取消接管，轮次 {turn_id}，账号 {account_label}", thread_id)
@@ -234,7 +295,8 @@ class QuotaRecoveryService:
             self._episodes.pop(thread_id)
             self._log(f"自动恢复成功，轮次 {turn_id}，实际账号 {account_label}", thread_id)
 
-    def observe(self, message: dict, direction: str = "output") -> None:
+    def observe(self, message: dict, direction: str = "output", *, request=None, schedule=None,
+                post=None, is_open=lambda: True) -> None:
         if not self.enabled:
             return
         method, params = message.get("method"), message.get("params")
@@ -250,7 +312,9 @@ class QuotaRecoveryService:
                 self._failovers.pop(thread_id, None)
                 self._log(f"结束原轮次跟踪：收到 {direction} {method}，原轮次 {failover[0]}", thread_id)
 
-        if direction == "input" or method in {"thread/closed", "thread/archived", "thread/deleted", "thread/goal/cleared"}:
+        if direction == "input" or method in {"thread/closed", "thread/archived", "thread/deleted"}:
+            self._pauses.pop(thread_id, None)
+            self._manual_stops.add(thread_id)
             self.pending.discard(thread_id)
             self._goal_recoveries.pop(thread_id, None)
             self._continued.discard(thread_id)
@@ -262,6 +326,24 @@ class QuotaRecoveryService:
         if not isinstance(turn, dict):
             return
         turn_id = turn.get("id") or params.get("turnId")
+        goal = params.get("goal")
+        if (method == "thread/goal/cleared"
+                or (method == "thread/goal/updated" and isinstance(goal, dict) and goal.get("status") == "paused")
+                or (method == "turn/completed" and turn.get("status") == "interrupted")):
+            if request is not None:
+                self._schedule_pause(thread_id, turn_id, request, schedule, post, is_open)
+            return
+        if method == "turn/started":
+            self._manual_stops.discard(thread_id)
+            if isinstance(turn_id, str) and turn_id:
+                self._latest_turns[thread_id] = turn_id
+                self._latest_turns.move_to_end(thread_id)
+                if len(self._latest_turns) > 2048:
+                    self._latest_turns.popitem(last=False)
+        elif turn_id and self._latest_turns.get(thread_id, turn_id) != turn_id:
+            return
+        if method in {"turn/started", "turn/completed", "item/agentMessage/delta"}:
+            self._pauses.pop(thread_id, None)
         if method == "item/agentMessage/delta":
             if failover and turn_id == failover[0]:
                 cancel_failover()
@@ -309,7 +391,7 @@ class QuotaRecoveryService:
 
     def _queue_recovery(self, thread_id: str, turn_id: str) -> None:
         key = (thread_id, turn_id)
-        if key in self._handled or thread_id in self._continued:
+        if key in self._handled or thread_id in self._continued or thread_id in self._pauses:
             return
         recovery = self._goal_recoveries.get(thread_id)
         if recovery is not None and recovery.started_turn == turn_id:
@@ -331,7 +413,7 @@ class QuotaRecoveryService:
             self._send(thread_id)
 
     def continue_after_quota_error(self, thread_id, request, schedule, post, is_open, *,
-                                   after_no_candidates=False, paused_candidate=None) -> None:
+                                   after_no_candidates=False) -> None:
         if not self.enabled or not is_open() or thread_id in self._goal_recoveries:
             return
         recovery = self._goal_recoveries[thread_id] = _GoalRecovery()
@@ -387,9 +469,6 @@ class QuotaRecoveryService:
                 finish("自动恢复已停止：无法查询目标状态，请检查 App Server 连接和目标状态")
                 return
             goal = goal_from(reply)
-            if paused_candidate is not None and (not isinstance(goal, dict) or goal.get("status") != "paused"):
-                self._goal_recoveries.pop(thread_id, None)
-                return
             if goal is None:
                 send("turn/start", {**params, "input": []}, continue_turn)
             elif not isinstance(goal, dict) or goal.get("threadId") != thread_id:
@@ -401,15 +480,4 @@ class QuotaRecoveryService:
             else:
                 finish("自动恢复已停止：目标当前状态不支持自动恢复")
 
-        def check_paused_goal():
-            if not valid():
-                return
-            if paused_candidate():
-                send("thread/goal/get", params, inspect)
-            else:
-                schedule(5000, check_paused_goal)
-
-        if paused_candidate is None:
-            send("thread/goal/get", params, inspect)
-        else:
-            schedule(1000, check_paused_goal)
+        send("thread/goal/get", params, inspect)
