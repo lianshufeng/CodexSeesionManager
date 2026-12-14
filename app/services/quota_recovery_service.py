@@ -21,6 +21,12 @@ class _FailoverEpisode:
 
 
 @dataclass
+class _PausedGoal:
+    resume_turn: Callable | None = None
+    confirmed: bool = False
+
+
+@dataclass
 class _GoalRecovery:
     activating: bool = False
     started_turn: str = ""
@@ -42,6 +48,7 @@ class QuotaRecoveryService:
         self._goal_recoveries: dict[str, _GoalRecovery] = {}
         self._failovers: dict[str, tuple[str, Callable]] = {}
         self._pauses: dict[str, object] = {}
+        self._paused_goals: dict[str, _PausedGoal] = {}
         self._latest_turns: OrderedDict[str, str] = OrderedDict()
         self._manual_stops: set[str] = set()
         self._episodes: OrderedDict[str, _FailoverEpisode] = OrderedDict()
@@ -55,6 +62,7 @@ class QuotaRecoveryService:
             self._goal_recoveries.clear()
             self._failovers.clear()
             self._pauses.clear()
+            self._paused_goals.clear()
             self._latest_turns.clear()
             self._manual_stops.clear()
             self._episodes.clear()
@@ -233,8 +241,55 @@ class QuotaRecoveryService:
 
         schedule(1000, lambda: query(3))
 
+    def _schedule_goal(self, thread_id, request, schedule, post, is_open):
+        previous = self._paused_goals.get(thread_id)
+        if (thread_id in self._manual_stops or (previous and not previous.confirmed)
+                or thread_id in self._goal_recoveries):
+            return
+        pending = self._paused_goals[thread_id] = _PausedGoal()
+        if previous:
+            pending.resume_turn = previous.resume_turn
+
+        def valid():
+            return self.enabled and is_open() and self._paused_goals.get(thread_id) is pending and not pending.confirmed
+
+        def confirm(reply):
+            if not valid():
+                return
+            result = None if reply.cancelled() else reply.result().get("result")
+            goal = result.get("goal") if isinstance(result, dict) else None
+            active = isinstance(goal, dict) and goal.get("threadId") == thread_id and goal.get("status") == "active"
+            self._finish_goal_pause(thread_id, schedule, active)
+
+        def activate():
+            if valid():
+                future = request("thread/goal/set", {"threadId": thread_id, "status": "active"}, guard=valid)
+                future.add_done_callback(lambda reply: post(lambda: confirm(reply)))
+
+        self._log("目标已暂停，1 秒后恢复目标", thread_id)
+        schedule(1000, activate)
+
+    def _finish_goal_pause(self, thread_id, schedule, active):
+        pending = self._paused_goals.get(thread_id)
+        if pending is None or pending.confirmed:
+            return
+        pending.confirmed = True
+        self._log("目标已恢复为执行状态" if active else "未确认目标恢复", thread_id)
+
+        def release():
+            if self._paused_goals.get(thread_id) is pending:
+                self._paused_goals.pop(thread_id)
+                if pending.resume_turn:
+                    pending.resume_turn()
+
+        # 目标激活可能自行启动轮次，给 turn/started 留出通知时间。
+        if active:
+            schedule(1000, release)
+        else:
+            release()
+
     def _schedule_pause(self, thread_id, turn_id, request, schedule, post, is_open=lambda: True):
-        # 同一轮次可能先后收到中断回执、暂停和目标清除通知。
+        # 同一轮次可能先后收到中断回执和目标清除通知。
         failover = self._failovers.get(thread_id)
         if failover:
             if turn_id and turn_id != failover[0]:
@@ -259,6 +314,10 @@ class QuotaRecoveryService:
 
         def resume():
             if not valid():
+                return
+            pending = self._paused_goals.get(thread_id)
+            if pending:
+                pending.resume_turn = resume
                 return
             if failover:
                 failover[1](valid)
@@ -302,7 +361,10 @@ class QuotaRecoveryService:
         method, params = message.get("method"), message.get("params")
         if not isinstance(params, dict):
             return
+        goal = params.get("goal")
         thread_id = params.get("threadId")
+        if not thread_id and method == "thread/goal/updated" and isinstance(goal, dict):
+            thread_id = goal.get("threadId")
         if not isinstance(thread_id, str) or not thread_id:
             return
         failover = self._failovers.get(thread_id)
@@ -314,6 +376,7 @@ class QuotaRecoveryService:
 
         if direction == "input" or method in {"thread/closed", "thread/archived", "thread/deleted"}:
             self._pauses.pop(thread_id, None)
+            self._paused_goals.pop(thread_id, None)
             self._manual_stops.add(thread_id)
             self.pending.discard(thread_id)
             self._goal_recoveries.pop(thread_id, None)
@@ -326,9 +389,17 @@ class QuotaRecoveryService:
         if not isinstance(turn, dict):
             return
         turn_id = turn.get("id") or params.get("turnId")
-        goal = params.get("goal")
+        if method == "thread/goal/updated" and isinstance(goal, dict):
+            if goal.get("threadId", thread_id) != thread_id:
+                return
+            if goal.get("status") == "paused" and request is not None:
+                self._schedule_goal(thread_id, request, schedule, post, is_open)
+            elif goal.get("status") and goal.get("status") != "paused":
+                self._finish_goal_pause(thread_id, schedule, goal["status"] == "active")
+            return
+        if method == "thread/goal/cleared":
+            self._finish_goal_pause(thread_id, schedule, False)
         if (method == "thread/goal/cleared"
-                or (method == "thread/goal/updated" and isinstance(goal, dict) and goal.get("status") == "paused")
                 or (method == "turn/completed" and turn.get("status") == "interrupted")):
             if request is not None:
                 self._schedule_pause(thread_id, turn_id, request, schedule, post, is_open)
@@ -415,6 +486,9 @@ class QuotaRecoveryService:
     def continue_after_quota_error(self, thread_id, request, schedule, post, is_open, *,
                                    after_no_candidates=False) -> None:
         if not self.enabled or not is_open() or thread_id in self._goal_recoveries:
+            return
+        if thread_id in self._paused_goals:
+            self._continued.discard(thread_id)
             return
         recovery = self._goal_recoveries[thread_id] = _GoalRecovery()
         params = {"threadId": thread_id}

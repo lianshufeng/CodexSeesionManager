@@ -88,7 +88,6 @@ class QuotaRecoveryAcceptance(unittest.TestCase):
                 def emit(method, direction="output", **params):
                     bridge._notify_protocol({"method": method, "params": {"threadId": "t", **params}}, direction)
 
-                emit("thread/goal/updated", goal={"status": "paused"})
                 emit("thread/goal/cleared")
                 emit("turn/completed", turn={"status": "interrupted", "id": "old"})
                 self.assertEqual(len(timers), 1)
@@ -116,6 +115,94 @@ class QuotaRecoveryAcceptance(unittest.TestCase):
                     self.assertFalse(timers)
                     emit("turn/interrupt", "input")
                     self.assertFalse(guard())
+
+    def test_goal_and_turn_pause_are_independent_in_both_orders(self):
+        for order in ("goal", "goal-turn", "turn-goal"):
+            for started in ("before_timer", "before_ack", "after_ack", "never"):
+                with self.subTest(order=order, started=started):
+                    timers = deque()
+                    ack = Future()
+                    request = Mock(side_effect=[ack, Future()])
+                    service = QuotaRecoveryService(Mock(), Mock(), Mock())
+                    service.set_enabled(True)
+
+                    def emit(method, **params):
+                        service.observe({"method": method, "params": {"threadId": "t", **params}},
+                                        request=request, schedule=lambda ms, cb: timers.append((ms, cb)),
+                                        post=lambda cb: cb())
+
+                    def start(when):
+                        if started == when:
+                            emit("turn/started", turn={"id": "new"})
+
+                    for event in order.split("-") * 2:
+                        if event == "goal":
+                            emit("thread/goal/updated", goal={"threadId": "t", "status": "paused"})
+                        else:
+                            emit("turn/completed", turn={"id": "old", "status": "interrupted"})
+                    self.assertEqual(len(timers), len(order.split("-")))
+                    start("before_timer")
+                    request.assert_not_called()
+                    while timers:
+                        delay, run = timers.popleft()
+                        self.assertEqual(delay, 1000)
+                        run()
+                    self.assertEqual(request.call_count, 1)
+                    self.assertEqual(request.call_args.args, ("thread/goal/set", {"threadId": "t", "status": "active"}))
+                    start("before_ack")
+                    ack.set_result({"result": {"goal": {"threadId": "t", "status": "active"}}})
+                    start("after_ack")
+                    delay, run = timers.popleft()
+                    self.assertEqual(delay, 1000)
+                    run()
+                    fallback = started == "never" and order != "goal"
+                    self.assertEqual(request.call_count, 2 if fallback else 1)
+                    if fallback:
+                        self.assertEqual(request.call_args.args, ("turn/start", {"threadId": "t", "input": []}))
+
+    def test_active_notification_and_ack_share_fallback_and_allow_manual_stop(self):
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                service = QuotaRecoveryService(Mock(), Mock(), Mock())
+                service.set_enabled(True)
+                timers = deque()
+                ack = Future()
+                request = Mock(side_effect=[ack, Future()])
+                options = dict(request=request, schedule=lambda ms, cb: timers.append(cb), post=lambda cb: cb())
+                active = {"threadId": "t", "status": "active"}
+                service.observe({"method": "thread/goal/updated", "params": {
+                    "goal": {"threadId": "t", "status": "paused"}}}, **options)
+                service.observe({"method": "turn/completed", "params": {
+                    "threadId": "t", "turn": {"id": "old", "status": "interrupted"}}}, **options)
+                timers.popleft()()
+                timers.popleft()()
+                service.observe({"method": "thread/goal/updated", "params": {"goal": active}}, **options)
+                ack.set_result({"result": {"goal": active}})
+                self.assertEqual(len(timers), 1)
+                if stop:
+                    service.observe({"method": "turn/interrupt", "params": {"threadId": "t"}}, "input")
+                timers.popleft()()
+                self.assertEqual([call.args[0] for call in request.call_args_list],
+                                 ["thread/goal/set"] + ([] if stop else ["turn/start"]))
+
+    def test_manual_actions_and_disabled_retry_cancel_goal_activation(self):
+        for action in ("turn/interrupt", "thread/goal/clear", "thread/goal/set", "turn/start", "disable"):
+            with self.subTest(action=action):
+                timers = []
+                request = Mock()
+                service = QuotaRecoveryService(Mock(), Mock(), Mock())
+                service.set_enabled(True)
+                event = {"method": "thread/goal/updated", "params": {"threadId": "t", "goal": {"status": "paused"}}}
+                options = dict(request=request, schedule=lambda ms, cb: timers.append(cb), post=lambda cb: cb())
+                service.observe(event, **options)
+                if action == "disable":
+                    service.set_enabled(False)
+                else:
+                    service.observe({"method": action, "params": {"threadId": "t"}}, "input")
+                service.observe(event, **options)
+                self.assertEqual(len(timers), 1)
+                timers.pop()()
+                request.assert_not_called()
 
     def test_late_interruption_does_not_resume_over_a_new_turn(self):
         schedule = Mock()
