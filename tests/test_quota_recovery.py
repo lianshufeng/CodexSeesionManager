@@ -68,6 +68,25 @@ class QuotaRecoveryAcceptance(unittest.TestCase):
         self.service.correction_finished()
         self.send.assert_called_once_with("thread-1")
 
+    def test_goal_clear_never_starts_a_turn_after_normal_completion(self):
+        for order in ("clear", "complete-clear", "clear-complete", "complete-clear-interrupt"):
+            with self.subTest(order=order):
+                service = QuotaRecoveryService(Mock(), Mock(), Mock())
+                service.set_enabled(True)
+                request, timers = Mock(), deque()
+                service.observe({"method": "turn/started", "params": {"threadId": "t", "turnId": "a"}})
+                for event in order.split("-"):
+                    status = "completed" if event == "complete" else "interrupted"
+                    message = {"method": "thread/goal/cleared", "params": {"threadId": "t"}}
+                    if event != "clear":
+                        message = {"method": "turn/completed", "params": {
+                            "threadId": "t", "turn": {"id": "a", "status": status}}}
+                    service.observe(message, request=request, schedule=lambda ms, cb: timers.append(cb),
+                                    post=lambda cb: cb())
+                while timers:
+                    timers.popleft()()
+                request.assert_not_called()
+
     def test_pause_events_share_one_direct_resume_and_respect_user_actions(self):
         for action in (None, "disabled", "turn/interrupt", "turn/start", "turn/steer",
                        "thread/goal/clear", "thread/closed", "turn/started", "closing"):

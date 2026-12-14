@@ -289,7 +289,7 @@ class QuotaRecoveryService:
             release()
 
     def _schedule_pause(self, thread_id, turn_id, request, schedule, post, is_open=lambda: True):
-        # 同一轮次可能先后收到中断回执和目标清除通知。
+        # 同一轮次可能先后收到中断回执和轮次中断通知。
         failover = self._failovers.get(thread_id)
         if failover:
             if turn_id and turn_id != failover[0]:
@@ -398,9 +398,10 @@ class QuotaRecoveryService:
                 self._finish_goal_pause(thread_id, schedule, goal["status"] == "active")
             return
         if method == "thread/goal/cleared":
+            # 正常完成后也会清除目标，只有明确的中断才能触发轮次恢复。
             self._finish_goal_pause(thread_id, schedule, False)
-        if (method == "thread/goal/cleared"
-                or (method == "turn/completed" and turn.get("status") == "interrupted")):
+            return
+        if method == "turn/completed" and turn.get("status") == "interrupted":
             if request is not None:
                 self._schedule_pause(thread_id, turn_id, request, schedule, post, is_open)
             return
@@ -444,6 +445,8 @@ class QuotaRecoveryService:
                 self._cancel_check(thread_id)
             return
         if method == "turn/completed" and turn.get("status") == "completed":
+            if turn_id:
+                self._handled.append((thread_id, turn_id))
             self.pending.discard(thread_id)
             self._continued.discard(thread_id)
             self._cancel_check(thread_id)
