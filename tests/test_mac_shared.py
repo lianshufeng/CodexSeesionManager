@@ -79,6 +79,10 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(bundled_cli(desktop), (contents / "Resources/arm64/codex").resolve())
             with patch("platform.machine", return_value="unknown"), self.assertRaisesRegex(RuntimeError, "唯一"):
                 bundled_cli(desktop)
+            observed = contents / "Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+            observed.parent.mkdir(parents=True)
+            observed.touch(mode=0o700)
+            self.assertEqual(bundled_cli(desktop), observed.resolve())
 
     async def test_stdio_frames_and_shutdown(self):
         import io
