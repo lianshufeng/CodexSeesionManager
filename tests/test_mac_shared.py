@@ -66,9 +66,12 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
             child.cmdline.return_value = ["python", str(main), "--mac-shared-stdio"]
             self.assertFalse(shared.desktop_paths(desktop))
             bound.add(str(path.with_suffix(".ready")))
-            self.assertEqual(shared.desktop_paths(desktop), {str(path)})
-            with patch.object(Path, "is_socket", return_value=True):
+            self.assertFalse(shared.desktop_paths(desktop))
+            with patch.object(Path, "is_socket", lambda p: p in (path, path.with_suffix(".ready"))):
+                self.assertEqual(shared.desktop_paths(desktop), {str(path)})
                 self.assertEqual(shared.desktop_paths(desktop, server), {str(path)})
+            with patch.object(Path, "is_socket", return_value=True):
+                self.assertEqual(shared.desktop_paths(desktop, server), original)
                 server.ppid.return_value = 999
                 self.assertFalse(shared.desktop_paths(desktop, server))
             child.cmdline.return_value[1] = str(main.with_name("other.py"))

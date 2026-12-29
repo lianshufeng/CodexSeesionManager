@@ -57,7 +57,14 @@ def desktop_paths(desktop, server=None):
                 for proof in proofs:
                     if not peers or Path(proof).name != "server.ready":
                         continue
-                    adapted.update(peers)
+                    # 监听地址可能已被原子改名，只有仍存在的套接字才能用于重连。
+                    live = {p for p in peers if Path(p).is_socket()}
+                    if live:
+                        adapted.update(live)
+                    else:
+                        published = Path(proof).with_suffix(".sock")
+                        if published.is_socket():
+                            adapted.add(str(published))
                 continue
             if (Path(child.exe()).name.lower() == "codex" and child.uids().effective == os.getuid()
                     and any(args[i:i + 2] == ["app-server", "proxy"] for i in range(1, len(args)))):
