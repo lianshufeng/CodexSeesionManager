@@ -945,7 +945,6 @@ class ProxyWindow:
                     self._proxy_kill_attempt_in_flight = False
                     quota_drop_message = (
                         "[AutoLoad] 额度下降命中非当前选举 token，等待下一次 WebSocket ping/pong 断开旧连接: "
-                        f"actual_refresh_token={refresh_token} target_refresh_token={target_refresh_token} "
                         f"quota={previous:g}%->{current:g}% raw={quota}"
                     )
                 break
@@ -1118,7 +1117,7 @@ class ProxyWindow:
         self._set_auto_load_target(row.refresh_token, row.access_token, row.account_id)
         if target_changed:
             print(
-                f"[AutoLoad] 负载目标: account_id={row.account_id} refresh_token={row.refresh_token} quota={row.quota}",
+                f"[AutoLoad] 负载目标: account_id={row.account_id} quota={row.quota}",
                 flush=True,
             )
         if not targeted_timeout and not round_robin:
@@ -4117,7 +4116,7 @@ del "%~f0" >nul 2>nul
             if row.refresh_token not in refreshed_tokens:
                 continue
             print(
-                f"  account_id={row.account_id} refresh_token={row.refresh_token} "
+                f"  account_id={row.account_id} "
                 f"last_refresh={row.last_refresh} quota={row.quota}",
                 flush=True,
             )
@@ -4127,7 +4126,7 @@ del "%~f0" >nul 2>nul
             return
         for row in delete_rows:
             print(
-                f"  account_id={row.account_id} refresh_token={row.refresh_token} "
+                f"  account_id={row.account_id} "
                 f"last_refresh={row.last_refresh} quota={row.quota} "
                 f"{'current' if row.current else ''} load_strategy={row.load_strategy}",
                 flush=True,
@@ -4137,7 +4136,7 @@ del "%~f0" >nul 2>nul
         for row in kept_rows:
             if any(item.account_id == row.account_id for item in delete_rows):
                 print(
-                    f"  account_id={row.account_id} refresh_token={row.refresh_token} "
+                    f"  account_id={row.account_id} "
                     f"last_refresh={row.last_refresh} quota={row.quota}",
                     flush=True,
                 )

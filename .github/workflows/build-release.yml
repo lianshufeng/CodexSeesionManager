@@ -141,12 +141,9 @@ jobs:
           name: CodexSeesionManager-windows-x64
           path: ${{ env.ZIP_PATH }}
 
-  publish:
+  verify:
     needs: [build, macos]
-    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -157,10 +154,34 @@ jobs:
         env:
           TAG: ${{ needs.build.outputs.tag }}
         run: |
+          test "$(find . -type f | wc -l)" -eq 5
           for suffix in windows-x64.zip macos-{arm64,x64}.{zip,dmg}; do
             test -s "CodexSeesionManager-$TAG-$suffix"
           done
           sha256sum *.zip *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: packages/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    needs: [build, verify]
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Check release hashes
+        working-directory: packages
+        run: |
+          test "$(find . -type f | wc -l)" -eq 6
+          sha256sum -c SHA256SUMS.txt
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:

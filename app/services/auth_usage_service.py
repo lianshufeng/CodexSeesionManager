@@ -296,7 +296,7 @@ class AuthUsageService:
         try:
             result = self.fetcher.fetch(access_token, account_id)
         except Exception as exc:
-            self._log(f"额度刷新失败: refresh_token={refresh_token} message={exc}")
+            self._log(f"额度刷新失败: account_id={account_id} message={exc}")
             result = None
         if result is None:
             with self._quota_lock:
@@ -316,7 +316,7 @@ class AuthUsageService:
             return item
         if not result.quota:
             if result.message:
-                self._log(f"额度刷新失败: refresh_token={refresh_token} message={result.message}")
+                self._log(f"额度刷新失败: account_id={account_id} message={result.message}")
             with self._quota_lock:
                 item = AuthQuotaItem(
                     refresh_token=refresh_token,

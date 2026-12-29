@@ -140,6 +140,65 @@ class PlatformTests(unittest.TestCase):
             self.assertEqual((row.note, row.load_strategy), ("旧版备注", LoadStrategy.PRIORITY))
             self.assertNotIn("_codex_session_manager", json.loads(restored.source_path.read_text("utf8")))
 
+    def test_quota_sync_and_load_mark(self):
+        import io
+        import json
+        import tkinter as tk
+        from contextlib import redirect_stdout
+        from app.models import LoadStrategy
+        from app.ui.proxy_window import ProxyWindow
+
+        quotas = {"a": 80, "b": 40, "c": 99}
+
+        def fetch(request, timeout):
+            account = request.get_header("Chatgpt-account-id")
+            primary = {"used_percent": 100 - quotas[account]}
+            if account == "b":
+                primary["reset_at"] = 1893456000
+            return io.BytesIO(json.dumps({
+                "email": f"{account}@test.invalid", "plan_type": "plus",
+                "rate_limit": {"primary_window": primary, "secondary_window": {"used_percent": 10}},
+            }).encode())
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+                os.environ, CODEX_SESSION_DATA_DIR=temp, CODEX_HOME=str(Path(temp) / ".codex")):
+            root = tk.Tk()
+            root.withdraw()
+            self.addCleanup(root.destroy)
+            window = ProxyWindow(root, remote_port=0, ui_check=True)
+            service = window.auth_sync_service
+            service.source_path.parent.mkdir(exist_ok=True)
+            for key in quotas:
+                service.save_logged_in_auth_file({"tokens": {"account_id": key, "access_token": f"access-{key}",
+                                                            "refresh_token": f"private-{key}"}})
+            self.assertTrue(service.activate_auth_file("private-a")[0])
+            self.assertTrue(service.set_auth_load_strategy("private-b", LoadStrategy.PRIORITY)[0])
+            self.assertTrue(service.set_auth_load_strategy("private-c", LoadStrategy.DISABLED)[0])
+            usage = window.auth_usage_service
+            output = io.StringIO()
+            with patch("app.utils.chatgpt_usage_fetcher.urlopen", side_effect=fetch), redirect_stdout(output):
+                for target in ("b", "a"):
+                    self.assertEqual(len(usage._refresh_once()), 3)
+                    self.assertTrue(window._apply_pending_quota_items())
+                    window._recompute_auto_load_target(targeted_timeout=True)
+                    self.assertEqual(window._get_auto_load_marks(), ("private-a", f"private-{target}"))
+                    rows = {row.account_id: window.auth_tree.set(item)
+                            for item, row in window._auth_rows_by_item.items()}
+                    self.assertEqual(rows["a"]["currentMark"], "★")
+                    self.assertEqual(rows["a"]["quotaRefreshTime"], "")
+                    self.assertTrue(rows["b"]["quotaRefreshTime"])
+                    self.assertEqual(usage.quota_refresh_time_5h_snapshot()["private-b"], "2030-01-01 08:00:00")
+                    self.assertEqual(window._quota_priority(rows["b"]["quota"]), quotas["b"])
+                    self.assertEqual(rows["b"]["loadStrategy"], "优先")
+                    self.assertEqual(rows["c"]["loadStrategy"], "禁用")
+                    self.assertEqual(rows["b"]["planType"], "plus")
+                    self.assertEqual([key for key in rows if rows[key]["loadMark"] == "●"], [target])
+                    if target == "b":
+                        self.assertTrue(service.increment_traffic_by_access_token(window._get_auto_load_target_access_token()))
+                        quotas["b"] = 0
+            self.assertEqual({r.account_id: r.traffic for r in service.list_auth_rows()}, {"a": 0, "b": 1, "c": 0})
+            self.assertNotIn("private-", output.getvalue())
+
     def test_ui_initialization(self):
         import tkinter as tk
         from app.ui.proxy_window import ProxyWindow
