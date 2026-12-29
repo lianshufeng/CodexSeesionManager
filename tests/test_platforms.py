@@ -233,6 +233,18 @@ class PlatformTests(unittest.TestCase):
                 "CFBundleExecutable": "Codex", "CFBundleShortVersionString": "1.2.3"}))
             self.assertIn(("Codex", binary, bundle, "1.2.3"), list(installations()))
 
+    def test_mac_bootstrap_shared_server_uses_official_cli(self):
+        from app.services.macos_launch import bootstrap_shared_server
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, CODEX_HOME=temp), \
+                patch("subprocess.run") as run:
+            bundle = Path(temp) / "Codex.app"
+            cli = bundle / "Contents/Resources/codex"
+            cli.parent.mkdir(parents=True)
+            cli.touch(mode=0o755)
+            run.return_value.returncode = 0
+            self.assertTrue(bootstrap_shared_server(bundle, home=Path(temp))[0])
+            self.assertEqual(run.call_args.args[0][1:], ["app-server", "daemon", "bootstrap", "--remote-control"])
+
     def test_diagnostics_excludes_paths_and_passwords(self):
         from app.services.self_test import diagnostics
         from unittest.mock import Mock
