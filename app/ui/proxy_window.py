@@ -60,7 +60,7 @@ from app.services.codex_retry_service import CodexRetryService
 from app.services.app_server_mqtt_service import AppServerMqttService
 from app.services.quota_recovery_service import QuotaRecoveryService
 from app.ui.app_server_mqtt_window import AppServerMqttWindow
-from app.utils.path_utils import app_root, codex_home, data_root
+from app.utils.path_utils import app_root, data_root
 from tkinter import messagebox, ttk
 
 from app.services.proxy_service import ProxyConfig, ProxyService
@@ -5409,12 +5409,6 @@ del "%~f0" >nul 2>nul
                     except (psutil.NoSuchProcess, psutil.AccessDenied):
                         continue
             try:
-                if sys.platform == "darwin":
-                    from app.services.macos_launch import bootstrap_shared_server
-                    ok, message = bootstrap_shared_server(exe.parent.parent.parent, home=codex_home())
-                    if not ok:
-                        messagebox.showerror("共享服务启动失败", message)
-                        return False
                 launched_at = time.time()
                 pid = activate_packaged_app(app_id, args[1:])
             except OSError as exc:

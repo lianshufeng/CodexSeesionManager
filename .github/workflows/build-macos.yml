@@ -15,7 +15,7 @@ jobs:
   desktop:
     name: Inspect official desktop transport
     if: github.ref == 'refs/heads/feature/macos-support'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +29,9 @@ jobs:
           set -euo pipefail
           python -m pip install psutil==7.2.2 websockets==15.0.1
           scratch=$(mktemp -d /tmp/csm-desktop.XXXXXXXX)
+          npm install --ignore-scripts --no-audit --no-fund --prefix "$scratch/cli" @openai/codex@0.180.0
+          export CSM_TEST_CODEX="$(find "$scratch/cli" -type f -name codex -print -quit)"
+          test -x "$CSM_TEST_CODEX"
           curl -fsSL --retry 3 https://persistent.oaistatic.com/codex-app-prod/Codex.dmg -o "$scratch/desktop.dmg" || { echo "::error::Desktop download failed"; exit 1; }
           hdiutil attach "$scratch/desktop.dmg" -readonly -nobrowse -mountpoint "$scratch/disk"
           trap 'hdiutil detach "$scratch/disk"' EXIT

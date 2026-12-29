@@ -52,7 +52,7 @@ async def inspect(app, *, cli=None):
                             path = Path(proc.exe()).resolve()
                             if path.is_relative_to(app.resolve()):
                                 observed_cli = path
-                            elif observed_cli is None:
+                            elif not modes:
                                 print("::notice::Desktop CLI is outside the signed bundle")
                             mode = "default-stdio"
                             if "proxy" in args:
@@ -71,7 +71,7 @@ async def inspect(app, *, cli=None):
                 if not desktop_paths(desktop):
                     continue
                 for pid, _, owner, _ in discover():
-                    if owner != child.pid:
+                    if owner != child.pid or (cli is not None and pid != server.pid):
                         continue
                     ws, _ = await open_shared(desktop, psutil.Process(pid))
                     rpc = SharedRPC(ws)
@@ -110,8 +110,8 @@ if __name__ == "__main__":
     verified, cli = asyncio.run(inspect(app))
     if not verified:
         if cli is None:
-            print("::notice::Desktop uses a stdio sidecar outside the app bundle. Direct sharing is unavailable.")
-            sys.exit(0)
+            cli = Path(os.environ["CSM_TEST_CODEX"])
+            print("::notice::Using pinned official CLI only for the isolated listener check")
         print("::notice::Testing whether the desktop joins an existing official Unix listener")
         if not asyncio.run(inspect(app, cli=cli))[0]:
             sys.exit(1)

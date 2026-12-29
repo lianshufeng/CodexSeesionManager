@@ -39,27 +39,3 @@ def launch_terminal(binary, env, keys):
     subprocess.run(["/usr/bin/osascript", "-e", "on run argv", "-e",
                     'tell application "Terminal" to do script (item 1 of argv)',
                     "-e", "end run", shlex.join(args)], check=True, timeout=15)
-
-
-def bundled_cli(bundle: Path) -> Path | None:
-    for relative in ("Contents/Resources/codex", "Contents/Resources/bin/codex",
-                     "Contents/MacOS/codex"):
-        candidate = bundle / relative
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
-    return None
-
-
-def bootstrap_shared_server(bundle: Path, *, home: Path) -> tuple[bool, str]:
-    cli = bundled_cli(bundle)
-    if cli is None:
-        return False, "官方桌面包未包含可启动的 Codex CLI，无法启用共享服务"
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    result = subprocess.run(
-        [str(cli), "app-server", "daemon", "bootstrap", "--remote-control"],
-        cwd=str(home), env={**os.environ, "CODEX_HOME": str(home)},
-        capture_output=True, text=True, encoding="utf8", errors="replace", timeout=30,
-    )
-    if result.returncode:
-        return False, (result.stderr or result.stdout or "App Server 共享启动失败")[-1000:]
-    return True, result.stdout.strip()[-1000:]

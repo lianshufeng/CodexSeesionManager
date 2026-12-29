@@ -89,12 +89,8 @@ class StatusBridge:
                         await self.observe({"method": "thread/status/changed",
                                             "params": {"threadId": tid, "status": current["status"]}})
                 # 仅订阅当前实例已经加载的会话，不扫描历史记录或创建新会话。
-                reply = {}
-                for _ in range(5):
-                    reply = await self.rpc.call("thread/resume", {"threadId": tid, "excludeTurns": True})
-                    if "no rollout found" not in str(reply.get("error", {}).get("message", "")):
-                        break
-                    await asyncio.sleep(1)
+                # 每轮只尝试一次，避免空会话阻塞其他会话的订阅。
+                reply = await self.rpc.call("thread/resume", {"threadId": tid, "excludeTurns": True})
                 thread = reply.get("result", {}).get("thread", {})
                 if thread.get("id") != tid:
                     if tid not in self.failed:
