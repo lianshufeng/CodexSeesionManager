@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import secrets
 from pathlib import Path
 import socket
 import sys
@@ -15,8 +16,92 @@ from app.services import mac_shared_server as shared
 
 
 class SharedTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reject_changed_peer_before_rpc(self):
+        ws = AsyncMock()
+        ws.transport = Mock()
+        ws.transport.get_extra_info.return_value.getsockopt.return_value = 200
+        with patch.object(shared, "shared_path", return_value=("/tmp/mock", 1, 2)), \
+                patch("websockets.asyncio.client.unix_connect", AsyncMock(return_value=ws)):
+            with self.assertRaisesRegex(RuntimeError, "拒绝连接"):
+                await shared.open_shared(Mock(), Mock(pid=100))
+        ws.send.assert_not_called()
+        ws.close.assert_awaited_once()
+
+    async def test_mqtt_status_and_detach(self):
+        from amqtt.client import MQTTClient
+        from app.services import mac_status_bridge as bridge
+        from app.services.app_server_mqtt_service import AppServerMqttService, AppServerTarget, MqttSettings
+        from app.services.mosquitto_broker import find_mosquitto
+
+        if not find_mosquitto():
+            self.skipTest("本机未配置隔离测试用 Mosquitto")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        target = AppServerTarget(101, 1, 202, 2)
+        service = AppServerMqttService()
+        service.target = target
+        settings = MqttSettings(port=port, password=secrets.token_hex(20), host="127.0.0.1")
+        ws = AsyncMock()
+        messages = asyncio.Queue()
+        commands = []
+
+        async def incoming():
+            while True:
+                yield await messages.get()
+
+        async def send(raw):
+            data = json.loads(raw)
+            commands.append(data["method"])
+            if "id" in data:
+                result = {"data": ["test"], "thread": {"id": "test", "status": {"type": "active"}}}
+                await messages.put(json.dumps({"id": data["id"], "result": result}))
+
+        ws.__aiter__.side_effect = incoming
+        ws.send.side_effect = send
+        desktop, server = Mock(pid=202), Mock(pid=101)
+        desktop.create_time.return_value, server.create_time.return_value = 2, 1
+        client = MQTTClient(config={"auto_reconnect": False})
+        with patch.object(bridge, "open_shared", AsyncMock(return_value=(ws, "identity"))), \
+                patch.object(bridge, "shared_path", return_value="identity") as check, \
+                patch.object(bridge, "psutil") as processes:
+            processes.Process.side_effect = {101: server, 202: desktop}.__getitem__
+            task = asyncio.create_task(bridge.run(service, settings, target))
+            try:
+                async with asyncio.timeout(15):
+                    while "thread/resume" not in commands or not service.count:
+                        if task.done():
+                            task.result()
+                        await asyncio.sleep(.05)
+                    await client.connect(f"mqtt://admin:{settings.password}@127.0.0.1:{port}")
+                    await client.subscribe([("codex/101/observed/output", 1), ("codex/101/reply/+", 1)])
+                    await messages.put(json.dumps({"method": "turn/completed", "params": {
+                        "threadId": "test", "turn": {"id": "1", "status": "completed", "items": ["private"]}}}))
+                    event = await client.deliver_message()
+                    self.assertIn(b"turn/completed", event.data)
+                    self.assertNotIn(b"private", event.data)
+                    for method in ("thread/read", "turn/start"):
+                        await client.publish("codex/101/command", json.dumps({
+                            "id": "test", "method": method, "params": {"threadId": "test"}}).encode(), qos=1)
+                        reply = json.loads((await client.deliver_message()).data)
+                        self.assertIn("result" if method == "thread/read" else "error", reply)
+                    self.assertNotIn("turn/start", commands)
+                    future = service.request("thread/goal/get", {"threadId": "test"})
+                    self.assertIn("result", await asyncio.wrap_future(future))
+                    await client.disconnect()
+                    check.return_value = "changed"
+                    with self.assertRaisesRegex(RuntimeError, "连接已变化"):
+                        await task
+                    self.assertFalse(service.attached)
+                    ws.close.assert_awaited_once()
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
     async def test_distinct_socket_rejected(self):
         desktop, server = Mock(), Mock()
+        desktop.children.return_value = []
         server.exe.return_value = "/test/codex"
         server.cmdline.return_value = ["codex", "app-server"]
         server.uids.return_value.effective = 123
@@ -25,6 +110,20 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(shared, "desktop_process", return_value=True), patch.object(os, "getuid", return_value=123, create=True):
             with self.assertRaisesRegex(RuntimeError, "未确认"):
                 shared.shared_path(desktop, server)
+
+    async def test_only_official_proxy_child_counts(self):
+        desktop, proxy, unrelated = Mock(), Mock(), Mock()
+        desktop.net_connections.return_value = []
+        desktop.children.return_value = [proxy, unrelated]
+        for child in (proxy, unrelated):
+            child.exe.return_value = "/test/codex"
+            child.uids.return_value.effective = 123
+        proxy.cmdline.return_value = ["codex", "app-server", "proxy"]
+        proxy.net_connections.return_value = [Mock(type=socket.SOCK_STREAM, raddr="/tmp/verified")]
+        unrelated.cmdline.return_value = ["codex", "app-server"]
+        with patch.object(os, "getuid", return_value=123, create=True):
+            self.assertEqual(shared.desktop_paths(desktop), {str(Path("/tmp/verified").resolve())})
+        unrelated.net_connections.assert_not_called()
 
     async def test_rpc_interleaving(self):
         ws = AsyncMock()
@@ -73,6 +172,10 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                             receiver = tasks.create_task(other.receive())
                             await other.initialize()
                             self.assertIn(tid, await other.loaded())
+                            result = await other.call("thread/resume", {"threadId": tid, "excludeTurns": True})
+                            self.assertEqual(result.get("result", {}).get("thread", {}).get("id"), tid,
+                                             "第二个客户端无法订阅已加载的会话")
+                            self.assertIn(tid, await rpc.loaded())
                             receiver.cancel()
                         finally:
                             await second.close()

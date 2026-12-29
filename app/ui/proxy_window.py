@@ -5653,9 +5653,6 @@ del "%~f0" >nul 2>nul
         self.root.destroy()
 
     def _open_app_server_mqtt(self) -> None:
-        if sys.platform == "darwin":
-            messagebox.showinfo("远程服务", "macOS 尚未支持连接桌面版的 App Server。远程状态和依赖它的自动恢复暂不可用。")
-            return
         dialog = self._app_server_mqtt_window
         if dialog is not None and dialog.window.winfo_exists():
             dialog.show()

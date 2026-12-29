@@ -69,8 +69,8 @@ setup(
             "build_exe": os.environ.get("BUILD_EXE_DIR", str(project_root / "build" / ("exe.win-amd64-3.13" if sys.platform == "win32" else "exe.macosx"))),
             "include_files": include_files,
             "include_msvcr": sys.platform == "win32",
-            "includes": ["frida._frida"] + (["win32crypt"] if sys.platform == "win32" else []),
-            "packages": ["mitmproxy", "mitmproxy_rs"] + (["mitmproxy_windows"] if sys.platform == "win32" else ["mitmproxy_macos"]) + ["psutil", "websocket", "pystray", "PIL", "app", "tiktoken", "tiktoken_ext", "tzdata", "playwright", "pyotp", "frida", "amqtt"],
+            "includes": ["frida._frida", "win32crypt"] if sys.platform == "win32" else ["websockets.asyncio.client", "keyring.backends.macOS"],
+            "packages": ["mitmproxy", "mitmproxy_rs"] + (["mitmproxy_windows", "frida"] if sys.platform == "win32" else ["mitmproxy_macos", "websockets"]) + ["psutil", "websocket", "pystray", "PIL", "app", "tiktoken", "tiktoken_ext", "tzdata", "playwright", "pyotp", "amqtt"],
             "excludes": []  # 不需要的库可以排除掉
         }
     }

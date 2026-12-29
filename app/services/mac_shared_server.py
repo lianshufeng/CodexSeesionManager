@@ -29,13 +29,26 @@ def connections(process, side):
     return paths
 
 
+def desktop_paths(desktop):
+    paths = connections(desktop, "raddr")
+    for child in desktop.children():
+        try:
+            args = child.cmdline()
+            if (Path(child.exe()).name.lower() == "codex" and child.uids().effective == os.getuid()
+                    and any(args[i:i + 2] == ["app-server", "proxy"] for i in range(1, len(args)))):
+                paths.update(connections(child, "raddr"))
+        except (psutil.Error, OSError):
+            continue
+    return paths
+
+
 def shared_path(desktop, server):
     if not desktop.is_running() or not server.is_running() or not desktop_process(desktop):
         raise RuntimeError("桌面客户端或服务已退出，请重新选择")
     if (server.uids().effective != os.getuid() or Path(server.exe()).name.lower() != "codex"
             or "app-server" not in server.cmdline()[1:]):
         raise RuntimeError("目标不是当前用户的 Codex App Server")
-    paths = connections(desktop, "raddr") & connections(server, "laddr")
+    paths = desktop_paths(desktop) & connections(server, "laddr")
     if len(paths) != 1:
         raise RuntimeError("未确认桌面端与目标服务共享唯一的 Unix Socket，已停止连接")
     path = paths.pop()

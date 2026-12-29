@@ -35,5 +35,11 @@ from app.services.platform_update import verify_mac_archive
 with tempfile.TemporaryDirectory(prefix="更新 验收-") as stage:
     verify_mac_archive(Path(sys.argv[1]), Path(stage))
 PY
-hdiutil create -ov -format UDZO -volname CodexSeesionManager -srcfolder "$app" "build/$name.dmg"
+for attempt in 1 2 3; do
+  if hdiutil create -ov -format UDZO -volname CodexSeesionManager -srcfolder "$app" "build/$name.dmg"; then
+    break
+  fi
+  if [[ "$attempt" == 3 ]]; then exit 1; fi
+  sleep "$((attempt * 5))"
+done
 hdiutil verify "build/$name.dmg"

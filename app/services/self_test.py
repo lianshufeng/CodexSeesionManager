@@ -57,6 +57,10 @@ def run():
         from app.version import APP_VERSION
         import tkinter as tk
         from app.ui.proxy_window import ProxyWindow
+        if sys.platform == "darwin":
+            from app.services.mac_status_bridge import StatusBridge
+            from websockets.asyncio.client import unix_connect
+            from keyring.backends.macOS import Keyring
         root = tk.Tk()
         root.withdraw()
         try:

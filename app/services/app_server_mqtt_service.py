@@ -52,6 +52,9 @@ class MqttSettingsStore:
 
     def load(self) -> MqttSettings:
         if not self.path.exists():
+            if sys.platform == "darwin":
+                import secrets
+                return MqttSettings(host="127.0.0.1", password=secrets.token_urlsafe(24))
             return MqttSettings()
         data = json.loads(self.path.read_text(encoding='utf-8'))
         password = unprotect_secret(str(data['password']))
@@ -73,9 +76,14 @@ class MqttSettingsStore:
 class AppServerTarget:
     pid: int
     created: float
+    desktop_pid: int | None = None
+    desktop_created: float | None = None
 
 
 def discover_app_servers() -> list[AppServerTarget]:
+    if sys.platform == "darwin":
+        from app.services.mac_shared_server import discover
+        return [AppServerTarget(*entry) for entry in discover()]
     return [AppServerTarget(info['pid'], info['create_time'])
             for process in psutil.process_iter(['pid', 'name', 'cmdline', 'create_time'])
             if (info := process.info)['name'] and info['name'].lower() == 'codex.exe'
@@ -395,10 +403,10 @@ class AppServerMqttService:
         self.count = self.dropped = 0
 
     def start(self, settings: MqttSettings, target: AppServerTarget) -> None:
-        if sys.platform == "darwin":
-            raise RuntimeError('macOS 暂不支持 App Server 远程注入，账号管理和代理功能仍可使用')
         if self.busy:
             raise RuntimeError('监听已经启动或正在停止')
+        if sys.platform == "darwin" and not target.desktop_pid:
+            raise RuntimeError("未找到桌面端已连接的共享 App Server")
         settings.validate()
         self._stop.clear()
         self._prepare_start(settings, target)
@@ -421,7 +429,7 @@ class AppServerMqttService:
         except Exception as exc:
             self.error = f'{type(exc).__name__}：{exc}'
             if self.status != '目标进程已退出':
-                self.status = ('已断开' if self.status in ('已附加', '正在重新附加', '等待旧探针卸载', '已断开')
+                self.status = ('已断开' if self.status in ('已共享', '已附加', '正在重新附加', '等待旧探针卸载', '已断开')
                                else '启动失败')
             self._record(self.status, self.error)
         else:
@@ -440,6 +448,10 @@ class AppServerMqttService:
             return False
 
     async def _run(self, settings: MqttSettings, target: AppServerTarget) -> None:
+        if sys.platform == "darwin":
+            from app.services.mac_status_bridge import run
+            await run(self, settings, target)
+            return
         seen = OrderedDict()
         try:
             parent = psutil.Process(target.pid).parent() if self._same_process(target) else None

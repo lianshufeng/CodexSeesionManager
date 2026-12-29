@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -35,7 +36,7 @@ class AppServerMqttWindow:
         try:
             settings = self.store.load()
         except Exception as exc:
-            settings = MqttSettings()
+            settings = MqttSettings(host="127.0.0.1", password="") if sys.platform == "darwin" else MqttSettings()
             messagebox.showerror('读取 MQTT 配置失败', str(exc), parent=self.window)
         self.port = tk.StringVar(self.window, value=str(settings.port))
         self.username = tk.StringVar(self.window, value=settings.username)
@@ -86,7 +87,8 @@ class AppServerMqttWindow:
         ttk.Button(actions, text='隐藏窗口', command=self.hide).pack(side='left')
         self.save_button = ttk.Button(actions, text='保存配置', command=self.save)
         self.save_button.pack(side='right')
-        self.start_button = ttk.Button(actions, text='启动并注入', command=self.start)
+        self.start_button = ttk.Button(actions, text='连接共享服务' if sys.platform == 'darwin' else '启动并注入',
+                                       command=self.start)
         self.start_button.pack(side='right', padx=6)
         self.stop_button = ttk.Button(actions, text='停止服务', command=self.service.stop)
         self.stop_button.pack(side='right')
@@ -193,7 +195,16 @@ class AppServerMqttWindow:
     def start(self) -> None:
         target = self.processes.get(self.target.get())
         if target is None:
+            if sys.platform == 'darwin' and not self.processes:
+                messagebox.showinfo('未检测到共享服务', '请在桌面端打开会话后刷新。仅支持已连接官方 Unix Socket 的桌面端。'
+                                    '独占标准输入输出的客户端无法共享，管理器不会启动第二个服务。', parent=self.window)
+                return
             messagebox.showwarning('请选择进程', '请先刷新并选择一个 App Server。', parent=self.window)
+            return
+        if sys.platform == 'darwin' and not messagebox.askokcancel(
+                '确认共享连接', f'桌面进程 {target.desktop_pid} · App Server {target.pid}\n'
+                '订阅此服务已加载的会话，并通过 MQTT 提供状态。已有的自动恢复设置继续生效。\n'
+                'MQTT 为明文连接，建议使用 127.0.0.1 和安全隧道。', parent=self.window):
             return
         if (settings := self.save()) is not None:
             try:
@@ -226,6 +237,10 @@ class AppServerMqttWindow:
         self.stop_button.configure(state='normal' if busy else 'disabled')
         self.connection.set(f'{self.host.get().strip()}:{self.port.get().strip()} · MQTT 3.1.1 / 5.0')
         writer = '可写' if self.service.writer_ready else '等待确认写端'
+        if sys.platform == 'darwin':
+            writer = '未发现共享 Unix Socket' if not busy and not getattr(self, 'processes', None) else '官方 API'
+            if self.service.attached:
+                writer = f'桌面 {self.service.target.desktop_pid} → 服务 {self.service.target.pid}'
         self.status.set(f'{self.service.status} · {writer} · 已发布 {self.service.count} 条'
                         + (f'\n{self.service.error}' if self.service.error else ''))
         rows = self.service.recent_events()

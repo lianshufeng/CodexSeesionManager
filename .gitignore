@@ -22,6 +22,7 @@
 !/tests/run_isolated.py
 !/tests/test_platforms.py
 !/tests/test_mac_shared.py
+!/tests/check_mac_desktop.py
 !/tests/test_browser_auth.py
 !/tests/test_quota_recovery.py
 !/tests/test_app_server_auto_start.py
