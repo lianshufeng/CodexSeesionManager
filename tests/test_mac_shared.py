@@ -57,11 +57,22 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
     def test_only_local_stdio_launch_is_adapted(self):
         from app.services.mac_stdio import stdio_command
         base = ["codex", "-c", "color=false", "--enable=test", "app-server"]
-        for listen in ([], ["--listen", "stdio://"], ["--listen=stdio://"]):
+        for listen in ([], ["--stdio"], ["--listen", "stdio://"], ["--listen=stdio://"]):
             self.assertEqual(stdio_command(base + listen), base)
         for suffix in (["proxy"], ["--listen=unix://"], ["--listen", "ws://localhost:1234"], ["--help"]):
             self.assertIsNone(stdio_command(base + suffix))
         self.assertIsNone(stdio_command(["codex", "exec", "app-server"]))
+
+    def test_desktop_startup_helpers_run_unmodified(self):
+        from app.services import mac_stdio
+        base = ["codex", "app-server", "--analytics-default-enabled"]
+        for mode in ("--print-startup-config", "--startup-oauth", "--startup-sign-out", "daemon"):
+            args = [*base, mode, "--startup-client-info", "{}"]
+            with self.subTest(mode=mode), patch.object(os, "execv", side_effect=SystemExit) as execute, \
+                    patch.dict(os.environ, CODEX_CLI_PATH="wrapper"), self.assertRaises(SystemExit):
+                mac_stdio.run(args)
+            execute.assert_called_once_with("codex", args)
+        self.assertEqual(mac_stdio.stdio_command(base + ["--stdio"]), base)
 
     def test_source_adapter_checks_real_interpreter_and_entry(self):
         desktop, child = Mock(), Mock()

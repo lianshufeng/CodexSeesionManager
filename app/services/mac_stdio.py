@@ -178,9 +178,13 @@ def stdio_command(args):
     index += 1
     while index < len(args):
         arg = args[index]
-        if arg in ("proxy", "generate-ts", "generate-json-schema", "--help", "--version"):
+        # 桌面端先查询配置和处理授权，这些调用必须保留官方 CLI 的原始输入输出。
+        if arg in ("proxy", "daemon", "generate-ts", "generate-json-schema", "help", "-h", "--help",
+                   "--version", "--print-startup-config", "--startup-oauth", "--startup-sign-out"):
             return None
-        if arg == "--listen":
+        if arg == "--stdio":
+            pass
+        elif arg == "--listen":
             index += 1
             if index >= len(args) or args[index] != "stdio://":
                 return None
