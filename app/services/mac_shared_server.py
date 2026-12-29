@@ -35,8 +35,17 @@ def desktop_paths(desktop):
     for child in desktop.children():
         try:
             args = child.cmdline()
-            if ("--mac-shared-stdio" in args and child.uids().effective == os.getuid()
-                    and Path(child.exe()).resolve() == Path(sys.executable).resolve()):
+            if "--mac-shared-stdio" in args and child.uids().effective == os.getuid():
+                # macOS 的 Python 启动器和实际运行的解释器可以位于不同路径。
+                if getattr(sys, "frozen", False):
+                    expected = sys.executable
+                else:
+                    expected = psutil.Process().exe()
+                    main = Path(__file__).resolve().parents[2] / "main.py"
+                    if len(args) < 3 or args[2] != "--mac-shared-stdio" or Path(args[1]).resolve() != main:
+                        continue
+                if Path(child.exe()).resolve() != Path(expected).resolve():
+                    continue
                 for path in connections(child, "raddr"):
                     if Path(path).name == "server.sock" and Path(path).with_suffix(".ready").is_file():
                         paths.add(path)

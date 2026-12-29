@@ -41,6 +41,27 @@ async def local_turn(rpc, tid):
 
 
 class SharedTests(unittest.IsolatedAsyncioTestCase):
+    def test_source_adapter_checks_real_interpreter_and_entry(self):
+        desktop, child = Mock(), Mock()
+        desktop.net_connections.return_value = []
+        desktop.children.return_value = [child]
+        child.uids.return_value.effective = 123
+        child.exe.return_value = psutil.Process().exe()
+        main = Path(__file__).resolve().parents[1] / "main.py"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(os, "getuid", return_value=123, create=True), \
+                patch.object(sys, "executable", "/different/python-launcher"):
+            path = Path(tmp).resolve() / "server.sock"
+            child.net_connections.return_value = [Mock(type=socket.SOCK_STREAM, raddr="/server.sock")]
+            def paths(process, side):
+                return {str(path)} if process is child and side == "raddr" else set()
+            self.enterContext(patch.object(shared, "connections", side_effect=paths))
+            child.cmdline.return_value = ["python", str(main), "--mac-shared-stdio"]
+            self.assertFalse(shared.desktop_paths(desktop))
+            path.with_suffix(".ready").touch()
+            self.assertEqual(shared.desktop_paths(desktop), {str(path)})
+            child.cmdline.return_value[1] = str(main.with_name("other.py"))
+            self.assertFalse(shared.desktop_paths(desktop))
+
     def test_bundled_cli_requires_unique_executable(self):
         from app.services.mac_stdio import bundled_cli
         with tempfile.TemporaryDirectory() as tmp:
