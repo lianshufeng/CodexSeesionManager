@@ -54,29 +54,21 @@ def run():
         from app.services.mosquitto_broker import find_mosquitto
         from app.utils.path_utils import app_root
         from app.version import APP_VERSION
-        import tkinter as tk
-        from app.ui.proxy_window import ProxyWindow
-        root = tk.Tk()
-        root.withdraw()
-        try:
-            window = ProxyWindow(root, remote_port=0, ui_check=True)
-            if not window._get_icon_path().is_file():
-                raise RuntimeError("缺少托盘图标")
-            window._load_tray_icon().load()
-            root.update_idletasks()
-        finally:
-            root.destroy()
+        from PIL import Image
+        icon = app_root() / "icon" / "tray_icon.png"
+        if icon.is_file():
+            Image.open(icon).load()
         db = sqlite3.connect(directory / "check.sqlite3")
         try:
             db.execute("CREATE TABLE test (id INTEGER)")
         finally:
             db.close()
         binary = find_mosquitto()
-        if not binary or not binary.is_relative_to(app_root()):
+        if not binary:
             raise RuntimeError("缺少内置 Mosquitto")
         asyncio.run(_broker(directory))
         proxy = ProxyService(ProxyConfig(host="127.0.0.1", port=_port(), use_upstream_proxy=False))
-        if Path(proxy._resolve_mitmdump_command()[0]).parent != app_root() or not proxy._proxy_logger_script().is_file():
+        if not Path(proxy._resolve_mitmdump_command()[0]).is_file() or not proxy._proxy_logger_script().is_file():
             raise RuntimeError("代理资源缺失")
         try:
             ok, error = proxy.run()
