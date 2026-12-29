@@ -28,6 +28,9 @@ from mitmproxy.tools.main import mitmdump
 
 
 def main() -> None:
+    if getattr(sys, "frozen", False):
+        # 动态加载代理插件时不能在签名后的应用目录内写入缓存。
+        sys.dont_write_bytecode = True
     raise SystemExit(mitmdump(args=sys.argv[1:]))
 
 

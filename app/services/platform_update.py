@@ -27,9 +27,11 @@ def verify_mac_archive(archive: Path, stage: Path) -> Path:
     binary = new / "Contents/MacOS/CodexSeesionManager"
     if new.is_symlink() or not binary.resolve().is_relative_to(new.resolve()) or not os.access(binary, os.X_OK):
         raise RuntimeError("更新包中缺少应用程序")
-    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(new)], check=True)
+    verify = ["/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", str(new)]
+    subprocess.run(verify, check=True)
     subprocess.run(["/usr/bin/lipo", str(binary), "-verify_arch", platform.machine()], check=True)
     subprocess.run([str(binary), "--self-test"], timeout=90, check=True)
+    subprocess.run(verify, check=True)
     return new
 
 

@@ -20,6 +20,7 @@ if find "$app" \( -name auth.json -o -name .mitmproxy -o -name 'mitmproxy-ca*' -
 codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"
 "$bin/CodexSeesionManager" --self-test
+codesign --verify --deep --strict --verbose=2 "$app"
 version=$(python -c 'from app.version import APP_VERSION; print(APP_VERSION)')
 arch=$(uname -m)
 if [[ "$arch" = x86_64 ]]; then arch=x64; fi
