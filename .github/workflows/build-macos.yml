@@ -38,7 +38,7 @@ jobs:
           app=$(find "$scratch/disk" -maxdepth 1 -type d -name '*.app' -print -quit)
           codesign --verify --deep --strict -R='anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"' "$app" || { echo "::error::Official signature check failed"; exit 1; }
           ditto "$app" "$scratch/$(basename "$app")"
-          PYTHONPATH=. python tests/check_mac_desktop.py "$scratch/$(basename "$app")" || { echo "::error::Desktop transport verification failed"; exit 1; }
+          PYTHONPATH=. python tests/check_mac_desktop.py "$scratch/$(basename "$app")"
 
   build:
     name: Build macOS (${{ matrix.arch }})
