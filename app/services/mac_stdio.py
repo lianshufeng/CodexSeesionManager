@@ -1,5 +1,6 @@
 """首次启动时在桌面端与官方 App Server 之间转换消息边界。"""
 import asyncio
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import signal
 import socket
 import sys
 import tempfile
+import traceback
 
 
 def bundled_cli(exe):
@@ -108,25 +110,31 @@ async def forward(reader, ws, output, on_initialized):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def serve(args):
+async def serve(args, trace=None):
     from websockets.asyncio.client import unix_connect
 
     loop = asyncio.get_running_loop()
     loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     reader = asyncio.StreamReader(limit=64 << 20)
     transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="csm-server-") as tmp:
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="csm-server-") as tmp, \
+            (tempfile.TemporaryFile() if trace else contextlib.nullcontext()) as errors:
         path = Path(tmp) / "server.sock"
+        # CI 仅记录启动阶段和错误类别，不输出参数值或会话内容。
         child = await asyncio.create_subprocess_exec(
             *args, "--listen", f"unix://{path}", stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL)
+            stdout=asyncio.subprocess.DEVNULL, stderr=errors)
         try:
+            if trace:
+                trace("spawned")
             async with asyncio.timeout(15):
                 while not path.is_socket():
                     if child.returncode is not None:
                         raise RuntimeError("官方服务未启动")
                     await asyncio.sleep(.05)
             async with unix_connect(str(path), max_size=64 << 20, close_timeout=1) as ws:
+                if trace:
+                    trace("connected")
                 if ws.transport.get_extra_info("socket").getsockopt(0, 0x002) != child.pid:
                     raise RuntimeError("官方服务身份不符")
                 # 只绑定，不监听。进程退出时内核自动撤销这个握手证明。
@@ -136,6 +144,14 @@ async def serve(args):
                     await forward(reader, ws, sys.stdout.buffer, initialized)
         finally:
             transport.close()
+            if trace and child.returncode is not None:
+                trace(f"exit-{child.returncode}")
+                errors.seek(0)
+                data = errors.read(32768).lower()
+                for tag in ("unexpected argument", "cannot be used", "invalid value", "permission denied",
+                            "failed to bind", "address already in use", "panicked", "not supported"):
+                    if tag.encode() in data:
+                        trace(tag.replace(" ", "-"))
             if child.returncode is None:
                 child.terminate()
                 try:
@@ -180,8 +196,24 @@ def stdio_command(args):
 def run(args):
     os.environ.pop("CODEX_CLI_PATH", None)
     command = stdio_command(args)
+    trace = None
     if os.environ.pop("CSM_TEST_DESKTOP_TRACE", None) == "1" and "app-server" in args:
-        (Path.home() / ("launcher-stdio" if command else "launcher-passthrough")).touch(mode=0o600)
+        def trace(stage):
+            (Path.home() / ("launcher-" + stage)).touch(mode=0o600)
+        trace("stdio" if command else "passthrough")
+        if command:
+            import re
+            for arg in command[1:]:
+                flag = arg.partition("=")[0]
+                if re.fullmatch(r"--[a-z][a-z-]{1,48}", flag):
+                    trace("flag-" + flag[2:])
     if command is None:
         os.execv(args[0], args)
-    asyncio.run(serve(command))
+    try:
+        asyncio.run(serve(command, trace))
+    except BaseException as exc:
+        if trace:
+            frames = traceback.extract_tb(exc.__traceback__)
+            line = next((f.lineno for f in reversed(frames) if f.filename.endswith("mac_stdio.py")), 0)
+            trace(f"{type(exc).__name__}-L{line}-errno{getattr(exc, 'errno', None)}")
+        raise

@@ -41,6 +41,19 @@ async def local_turn(rpc, tid):
 
 
 class SharedTests(unittest.IsolatedAsyncioTestCase):
+    def test_adapter_failure_trace_is_private(self):
+        from app.services import mac_stdio
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
+                patch.dict(os.environ, CSM_TEST_DESKTOP_TRACE="1"), \
+                patch.object(mac_stdio, "serve", Mock(side_effect=OSError(22, "private"))):
+            with self.assertRaises(OSError):
+                mac_stdio.run(["codex", "app-server", "--config=private"])
+            markers = [p.name for p in Path(tmp).iterdir()]
+            self.assertIn("launcher-stdio", markers)
+            self.assertTrue(any("errno22" in name for name in markers))
+            self.assertNotIn("private", str(markers))
+            self.assertNotIn("CSM_TEST_DESKTOP_TRACE", os.environ)
+
     def test_only_local_stdio_launch_is_adapted(self):
         from app.services.mac_stdio import stdio_command
         base = ["codex", "-c", "color=false", "--enable=test", "app-server"]
