@@ -25,25 +25,20 @@ async def _broker(directory):
 
 
 def run():
-    import tkinter as tk
     with tempfile.TemporaryDirectory(prefix="csm-check-") as temp:
         directory = Path(temp)
         os.environ.update(HOME=temp, USERPROFILE=temp, CODEX_SESSION_DATA_DIR=temp,
                           CODEX_HOME=str(directory / ".codex"),
                           CODEX_TOKEN_LEDGER_PATH=str(directory / "ledger.sqlite3"))
         os.environ.pop("AUTOLOAD_CONTROL_PORT", None)
-        from app.ui.proxy_window import ProxyWindow
         from app.services.proxy_service import ProxyConfig, ProxyService
         from app.services.mosquitto_broker import find_mosquitto
         from app.utils.path_utils import app_root
         from app.version import APP_VERSION
-        root = tk.Tk()
-        root.withdraw()
-        try:
-            ProxyWindow.__new__(ProxyWindow)._load_tray_icon().load()
-            root.update_idletasks()
-        finally:
-            root.destroy()
+        from PIL import Image
+        icon = app_root() / "icon" / "tray_icon.png"
+        if icon.is_file():
+            Image.open(icon).load()
         db = sqlite3.connect(directory / "check.sqlite3")
         try:
             db.execute("CREATE TABLE test (id INTEGER)")

@@ -322,6 +322,11 @@ class AppServerMqttService:
     def start_after_launch(self, exe: Path, pid: int, launched_at: float,
                            *, timeout: float = 30, interval: float = 0.5) -> None:
         """等待本次桌面启动的子进程，旧探针清理完成后复用注入流程。"""
+        if sys.platform == "darwin":
+            self.status = 'macOS 暂不支持 App Server 注入'
+            self.error = '当前版本的远程状态桥依赖 Windows 进程接口，核心代理功能不受影响。'
+            self._record(self.status, self.error)
+            return
         previous = tuple(dict.fromkeys(thread for thread in (
             self._thread, self._launch_thread, *self._retiring_threads)
             if thread is not None and thread.is_alive()))
@@ -395,6 +400,8 @@ class AppServerMqttService:
         self.count = self.dropped = 0
 
     def start(self, settings: MqttSettings, target: AppServerTarget) -> None:
+        if sys.platform == "darwin":
+            raise RuntimeError('macOS 暂不支持 App Server 远程注入，账号管理和代理功能仍可使用')
         if self.busy:
             raise RuntimeError('监听已经启动或正在停止')
         settings.validate()

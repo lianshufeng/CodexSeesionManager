@@ -3,7 +3,14 @@ set -euo pipefail
 cd "$(dirname "$0")"
 [[ "$(uname -s)" == Darwin ]]
 mkdir -p build
-python -c 'from PIL import Image; Image.open("icon/tray_icon.png").convert("RGBA").resize((1024,1024)).save("build/icon.icns")'
+rm -rf build/icon.iconset build/icon.icns
+mkdir -p build/icon.iconset
+for size in 16 32 128 256 512; do
+  sips -z "$size" "$size" icon/tray_icon.png --out "build/icon.iconset/icon_${size}x${size}.png" >/dev/null
+  double=$((size * 2))
+  sips -z "$double" "$double" icon/tray_icon.png --out "build/icon.iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns build/icon.iconset -o build/icon.icns
 python setup.py bdist_mac
 app=build/CodexSeesionManager.app
 bin="$app/Contents/MacOS"
