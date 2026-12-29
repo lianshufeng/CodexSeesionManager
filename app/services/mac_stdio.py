@@ -6,6 +6,7 @@ from pathlib import Path
 import platform
 import shlex
 import signal
+import socket
 import sys
 import tempfile
 
@@ -62,16 +63,29 @@ def launcher(directory, cli):
     return str(wrapper)
 
 
-async def forward(reader, ws, output, ready):
+async def forward(reader, ws, output, on_initialized):
+    initialization_id = None
+    accepted = False
+
     async def incoming():
+        nonlocal initialization_id
+        initialized = False
         while line := await reader.readline():
+            message = {} if initialized else json.loads(line)
+            if message.get("method") == "initialize":
+                initialization_id = message.get("id")
             await ws.send(line.decode("utf8").rstrip("\r\n"))
-            if not ready.exists() and json.loads(line).get("method") == "initialized":
-                ready.touch(mode=0o600)
+            if accepted and message.get("method") == "initialized":
+                on_initialized()
+                initialized = True
 
     async def outgoing():
+        nonlocal accepted
         async for frame in ws:
-            data = json.dumps(json.loads(frame), ensure_ascii=False).encode() + b"\n"
+            message = json.loads(frame)
+            if initialization_id is not None and message.get("id") == initialization_id and "result" in message:
+                accepted = True
+            data = json.dumps(message, ensure_ascii=False).encode() + b"\n"
             await asyncio.to_thread(output.write, data)
             await asyncio.to_thread(output.flush)
 
@@ -107,7 +121,11 @@ async def serve(args):
             async with unix_connect(str(path), max_size=64 << 20, close_timeout=1) as ws:
                 if ws.transport.get_extra_info("socket").getsockopt(0, 0x002) != child.pid:
                     raise RuntimeError("官方服务身份不符")
-                await forward(reader, ws, sys.stdout.buffer, path.with_suffix(".ready"))
+                # 只绑定，不监听。进程退出时内核自动撤销这个握手证明。
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as proof:
+                    def initialized():
+                        proof.bind(str(path.with_suffix(".ready")))
+                    await forward(reader, ws, sys.stdout.buffer, initialized)
         finally:
             transport.close()
             if child.returncode is None:

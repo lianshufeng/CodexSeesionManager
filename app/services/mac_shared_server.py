@@ -46,8 +46,9 @@ def desktop_paths(desktop):
                         continue
                 if Path(child.exe()).resolve() != Path(expected).resolve():
                     continue
+                bound = connections(child, "laddr")
                 for path in connections(child, "raddr"):
-                    if Path(path).name == "server.sock" and Path(path).with_suffix(".ready").is_file():
+                    if Path(path).name == "server.sock" and str(Path(path).with_suffix(".ready")) in bound:
                         paths.add(path)
                 continue
             if (Path(child.exe()).name.lower() == "codex" and child.uids().effective == os.getuid()

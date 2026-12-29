@@ -51,13 +51,15 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(os, "getuid", return_value=123, create=True), \
                 patch.object(sys, "executable", "/different/python-launcher"):
             path = Path(tmp).resolve() / "server.sock"
-            child.net_connections.return_value = [Mock(type=socket.SOCK_STREAM, raddr="/server.sock")]
+            bound = set()
             def paths(process, side):
-                return {str(path)} if process is child and side == "raddr" else set()
+                if process is not child:
+                    return set()
+                return {str(path)} if side == "raddr" else bound
             self.enterContext(patch.object(shared, "connections", side_effect=paths))
             child.cmdline.return_value = ["python", str(main), "--mac-shared-stdio"]
             self.assertFalse(shared.desktop_paths(desktop))
-            path.with_suffix(".ready").touch()
+            bound.add(str(path.with_suffix(".ready")))
             self.assertEqual(shared.desktop_paths(desktop), {str(path)})
             child.cmdline.return_value[1] = str(main.with_name("other.py"))
             self.assertFalse(shared.desktop_paths(desktop))
@@ -98,7 +100,7 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ready = Path(tmp) / "ready"
             async with asyncio.timeout(5):
-                task = asyncio.create_task(forward(reader, ws, output, ready))
+                task = asyncio.create_task(forward(reader, ws, output, ready.touch))
                 reader.feed_data(b'{"method":"initialize","id":1}\n')
                 while not output.getvalue():
                     await asyncio.sleep(.01)
@@ -148,8 +150,11 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                         if child.returncode is not None:
                             self.fail("适配器在桌面握手后提前退出")
                         paths = shared.connections(adapter, "raddr") & shared.connections(server, "laddr")
-                        ready = any(Path(p).with_suffix(".ready").is_file() for p in paths)
-                        stage = f"套接字匹配 common={len(paths)} ready={ready} flag={'--mac-shared-stdio' in adapter.cmdline()}"
+                        ready = any(str(Path(p).with_suffix(".ready")) in shared.connections(adapter, "laddr")
+                                    for p in paths)
+                        named = any(Path(p).name == "server.sock" for p in paths)
+                        stage = (f"套接字匹配 common={len(paths)} named={named} ready={ready} "
+                                 f"bound={len(shared.connections(adapter, 'laddr'))} flag={'--mac-shared-stdio' in adapter.cmdline()}")
                         await asyncio.sleep(.1)
                     stage = "身份验证"
                     with patch.object(shared, "desktop_process", return_value=True):
