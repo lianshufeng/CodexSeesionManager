@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import platform
 import shlex
 import signal
 import sys
@@ -12,23 +13,30 @@ import tempfile
 def bundled_cli(exe):
     contents = exe.parent.parent.resolve()
     direct = contents / "Resources" / "codex"
-    candidates = [direct] if direct.is_file() else contents.rglob("codex")
-    matches = {p.resolve() for p in candidates if p.name == "codex" and p.is_file()
+    candidates = [direct] if direct.is_file() else contents.rglob("*")
+    matches = {p.resolve() for p in candidates if p.name.lower() == "codex" and p.is_file()
                and p.resolve().is_relative_to(contents) and p.resolve() != exe.resolve()
                and os.access(p, os.X_OK)}
+    if len(matches) > 1:
+        aliases = {"arm64": ("arm64", "aarch64"), "x86_64": ("x64", "x86_64")}
+        arch = aliases.get(platform.machine().lower(), ())
+        native = {p for p in matches if any(part.lower().split("-")[0] in arch
+                                           for part in p.relative_to(contents).parts[:-1])}
+        if len(native) == 1:
+            return native.pop()
     if len(matches) != 1:
-        raise RuntimeError("无法确定桌面应用自带的唯一 Codex CLI，请使用普通启动。")
+        raise RuntimeError(f"无法确定桌面应用自带的唯一 Codex CLI（候选数 {len(matches)}），请使用普通启动。")
     return matches.pop()
 
 
-def shared_environment(exe, env, cli=None):
+def shared_environment(exe, env):
     from app.services.mac_shared_server import desktop_process
     from app.utils.path_utils import data_root
     import psutil
 
     if any(desktop_process(p) for p in psutil.process_iter(["name"]) if p.info["name"] in ("Codex", "ChatGPT")):
         raise RuntimeError("桌面端已在运行。请先尝试连接已有共享服务，或自行退出桌面端后再启动。")
-    cli = cli or bundled_cli(exe)
+    cli = bundled_cli(exe)
     directory = data_root() / "shared-launch"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if directory.is_symlink() or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:

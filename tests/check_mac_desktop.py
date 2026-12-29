@@ -26,7 +26,7 @@ async def inspect(app, *, cli=None, adapted=False):
             os.environ["CODEX_SESSION_DATA_DIR"] = temp
             if cli.is_relative_to(app.resolve()) and bundled_cli(binary) != cli:
                 raise RuntimeError("共享启动选择的 CLI 与桌面端实际使用的 CLI 不一致")
-            env = shared_environment(binary, env, cli=cli)
+            env = shared_environment(binary, env)
         elif cli is not None:
             server = await asyncio.create_subprocess_exec(
                 str(cli), "app-server", "--listen", "unix://", env=env, cwd=temp,
@@ -59,6 +59,8 @@ async def inspect(app, *, cli=None, adapted=False):
                         if "app-server" in args and Path(proc.exe()).name.lower() == "codex":
                             path = Path(proc.exe()).resolve()
                             if path.is_relative_to(app.resolve()):
+                                if observed_cli is None:
+                                    print(f"::notice::Signed desktop CLI {path.relative_to(app.resolve())}")
                                 observed_cli = path
                             elif not modes:
                                 print("::notice::Desktop CLI is outside the signed bundle")

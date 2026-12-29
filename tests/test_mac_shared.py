@@ -73,7 +73,11 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                 cli.touch(mode=0o700)
                 if arch == "arm64":
                     self.assertEqual(bundled_cli(desktop), cli.resolve())
-            with self.assertRaisesRegex(RuntimeError, "唯一"):
+            with patch("platform.machine", return_value="x86_64"):
+                self.assertEqual(bundled_cli(desktop), cli.resolve())
+            with patch("platform.machine", return_value="arm64"):
+                self.assertEqual(bundled_cli(desktop), (contents / "Resources/arm64/codex").resolve())
+            with patch("platform.machine", return_value="unknown"), self.assertRaisesRegex(RuntimeError, "唯一"):
                 bundled_cli(desktop)
 
     async def test_stdio_frames_and_shutdown(self):
@@ -123,6 +127,7 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
             child = await asyncio.create_subprocess_exec(
                 wrapper, "app-server", cwd=tmp, env=dict(os.environ, HOME=tmp, CODEX_HOME=tmp),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+            stage = "桌面握手"
             try:
                 async with asyncio.timeout(25):
                     child.stdin.write(b'{"method":"initialize","id":1,"params":{"clientInfo":{"name":"fixture","version":"1"}}}\n')
@@ -130,14 +135,22 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("result", reply)
                     child.stdin.write(b'{"method":"initialized"}\n')
                     await child.stdin.drain()
+                    stage = "服务子进程"
                     desktop = psutil.Process()
-                    server, = psutil.Process(child.pid).children()
+                    adapter = psutil.Process(child.pid)
+                    server, = adapter.children()
+                    stage = "套接字匹配"
                     while not shared.desktop_paths(desktop) & shared.connections(server, "laddr"):
                         if child.returncode is not None:
                             self.fail("适配器在桌面握手后提前退出")
+                        paths = shared.connections(adapter, "raddr") & shared.connections(server, "laddr")
+                        ready = any(Path(p).with_suffix(".ready").is_file() for p in paths)
+                        stage = f"套接字匹配 common={len(paths)} ready={ready} flag={'--mac-shared-stdio' in adapter.cmdline()}"
                         await asyncio.sleep(.1)
+                    stage = "身份验证"
                     with patch.object(shared, "desktop_process", return_value=True):
                         ws, identity = await shared.open_shared(desktop, server)
+                    stage = "第二客户端握手"
                     rpc = shared.SharedRPC(ws)
                     listener = asyncio.create_task(rpc.receive())
                     try:
@@ -147,10 +160,14 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                         listener.cancel()
                         await asyncio.gather(listener, return_exceptions=True)
                         await ws.close()
+                    stage = "退出清理"
                     child.stdin.close()
                     self.assertEqual(await child.wait(), 0)
                     self.assertFalse(Path(identity[0]).exists())
                     self.assertFalse(server.is_running())
+            except Exception as exc:
+                print(f"::error::Mac 共享启动 {stage} {type(exc).__name__}", flush=True)
+                raise
             finally:
                 if child.returncode is None:
                     child.terminate()
