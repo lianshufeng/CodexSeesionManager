@@ -21,7 +21,7 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: macos-15
+            runner: macos-26
           - arch: x64
             runner: macos-26-intel
 
@@ -110,7 +110,6 @@ jobs:
             build/*.zip
 
       - name: Check actual desktop with an empty temporary profile
-        if: matrix.arch == 'arm64'
         timeout-minutes: 15
         run: |
           set -euo pipefail
@@ -121,6 +120,12 @@ jobs:
           trap 'hdiutil detach "$scratch/disk"' EXIT
           app=$(find "$scratch/disk" -maxdepth 1 -type d -name '*.app' -print -quit)
           codesign --verify --deep --strict -R='anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"' "$app" || { echo "::error::Official signature check failed"; exit 1; }
+          executable=$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")
+          arches=$(lipo -archs "$app/Contents/MacOS/$executable")
+          if [[ "$(uname -m)" == x86_64 && " $arches " != *" x86_64 "* ]]; then
+            echo "::notice::Official desktop lacks Intel support. Desktop verification required on ARM."
+            exit 0
+          fi
           ditto "$app" "$scratch/$(basename "$app")"
           export CSM_TEST_MANAGER="$PWD/build/CodexSeesionManager.app/Contents/MacOS/CodexSeesionManager"
           test -x "$CSM_TEST_MANAGER"
