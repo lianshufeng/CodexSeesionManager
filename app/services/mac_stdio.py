@@ -9,6 +9,26 @@ import sys
 import tempfile
 
 
+def shared_environment(exe, env):
+    from app.services.mac_shared_server import desktop_process
+    from app.utils.path_utils import data_root
+    import psutil
+
+    if any(desktop_process(p) for p in psutil.process_iter(["name"]) if p.info["name"] in ("Codex", "ChatGPT")):
+        raise RuntimeError("桌面端已在运行。请先尝试连接已有共享服务，或自行退出桌面端后再启动。")
+    cli = exe.parent.parent / "Resources" / "codex"
+    if not cli.is_file() or not os.access(cli, os.X_OK):
+        raise RuntimeError("没有找到桌面应用自带的官方 Codex CLI，请使用普通启动。")
+    directory = data_root() / "shared-launch"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
+        raise RuntimeError("共享启动目录必须为当前用户私有")
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        wrapper = launcher(Path(tmp), cli)
+        os.replace(wrapper, directory / "codex")
+    return dict(env, CODEX_CLI_PATH=str(directory / "codex"))
+
+
 def launcher(directory, cli):
     command = [sys.executable]
     if not getattr(sys, "frozen", False):

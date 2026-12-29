@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 import psutil
-from app.services.mac_stdio import launcher
+from app.services.mac_stdio import shared_environment
 
 from app.services.mac_shared_server import SharedRPC, desktop_paths, discover, open_shared
 
@@ -23,7 +23,8 @@ async def inspect(app, *, cli=None, adapted=False):
         Path(env["CODEX_HOME"]).mkdir(mode=0o700)
         observed_cli = None
         if adapted:
-            env["CODEX_CLI_PATH"] = launcher(Path(temp), cli)
+            os.environ["CODEX_SESSION_DATA_DIR"] = temp
+            env = shared_environment(binary, env)
         elif cli is not None:
             server = await asyncio.create_subprocess_exec(
                 str(cli), "app-server", "--listen", "unix://", env=env, cwd=temp,

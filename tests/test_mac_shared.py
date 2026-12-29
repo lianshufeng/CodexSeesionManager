@@ -41,6 +41,73 @@ async def local_turn(rpc, tid):
 
 
 class SharedTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stdio_frames_and_shutdown(self):
+        import io
+        from app.services.mac_stdio import forward
+
+        reader = asyncio.StreamReader()
+        ws = AsyncMock()
+        output = io.BytesIO()
+        async def replies():
+            yield '{\n"id":1,"result":"中文"\n}'
+            await asyncio.Future()
+        ws.__aiter__.side_effect = replies
+        with tempfile.TemporaryDirectory() as tmp:
+            ready = Path(tmp) / "ready"
+            async with asyncio.timeout(5):
+                task = asyncio.create_task(forward(reader, ws, output, ready))
+                reader.feed_data(b'{"method":"initialize","id":1}\n')
+                while not output.getvalue():
+                    await asyncio.sleep(.01)
+                self.assertFalse(ready.exists())
+                self.assertEqual(len(output.getvalue().splitlines()), 1)
+                self.assertEqual(json.loads(output.getvalue())["result"], "中文")
+                reader.feed_data(b'{"method":"initialized"}\r\n')
+                reader.feed_eof()
+                await task
+                self.assertTrue(ready.is_file())
+                self.assertEqual(ws.send.await_count, 2)
+                ws.send.assert_awaited_with('{"method":"initialized"}')
+
+    async def test_existing_desktop_prevents_second_start(self):
+        from app.services.mac_stdio import shared_environment
+        with patch.object(psutil, "process_iter", return_value=[Mock(info={"name": "Codex"})]), \
+                patch.object(shared, "desktop_process", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "已在运行"):
+                shared_environment(Path("Codex"), {})
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.environ.get("CSM_TEST_CODEX"), "仅在 Mac 测试官方服务")
+    async def test_stdio_official_launch_and_cleanup(self):
+        from app.services.mac_stdio import launcher
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="csm-") as tmp:
+            wrapper = launcher(Path(tmp), Path(os.environ["CSM_TEST_CODEX"]))
+            child = await asyncio.create_subprocess_exec(
+                wrapper, "app-server", cwd=tmp, env=dict(os.environ, HOME=tmp, CODEX_HOME=tmp),
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+            try:
+                async with asyncio.timeout(25):
+                    child.stdin.write(b'{"method":"initialize","id":1,"params":{"clientInfo":{"name":"fixture","version":"1"}}}\n')
+                    reply = json.loads(await child.stdout.readline())
+                    self.assertIn("result", reply)
+                    child.stdin.write(b'{"method":"initialized"}\n')
+                    await child.stdin.drain()
+                    desktop = psutil.Process()
+                    while not shared.desktop_paths(desktop):
+                        await asyncio.sleep(.1)
+                    server, = psutil.Process(child.pid).children()
+                    with patch.object(shared, "desktop_process", return_value=True):
+                        ws, identity = await shared.open_shared(desktop, server)
+                    await ws.close()
+                    child.stdin.close()
+                    self.assertEqual(await child.wait(), 0)
+                    self.assertFalse(Path(identity[0]).exists())
+                    self.assertFalse(server.is_running())
+            finally:
+                if child.returncode is None:
+                    child.terminate()
+                    await asyncio.wait_for(child.wait(), 10)
+
     async def assert_live_bridge(self, server, desktop, rpc, tid):
         from amqtt.client import MQTTClient
         from app.services import mac_status_bridge as bridge

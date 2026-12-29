@@ -5373,6 +5373,17 @@ del "%~f0" >nul 2>nul
             )
             return True
         args = [str(exe)]
+        if sys.platform == "darwin" and exe.name in ("Codex", "ChatGPT") and messagebox.askyesno(
+            "共享启动（实验性）", "是否为远程状态服务启用共享启动？\n"
+            "桌面端将通过本机适配器连接应用自带的 App Server。选择“否”可普通启动。",
+            default="no",
+        ):
+            from app.services.mac_stdio import shared_environment
+            try:
+                env = shared_environment(exe, env)
+            except (OSError, RuntimeError) as exc:
+                messagebox.showwarning("无法共享启动", str(exc))
+                return False
         if self.codex_retry_service.debugging_enabled:
             if self.codex_retry_service.running_without_debugging(exe):
                 messagebox.showwarning("需要重新启动", "请先完全退出 Codex，再从管理器启动，以启用默认调试连接。")

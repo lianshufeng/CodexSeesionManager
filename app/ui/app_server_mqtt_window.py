@@ -197,7 +197,7 @@ class AppServerMqttWindow:
         if target is None:
             if sys.platform == 'darwin' and not self.processes:
                 messagebox.showinfo('未检测到共享服务', '请在桌面端打开会话后刷新。仅支持已连接官方 Unix Socket 的桌面端。'
-                                    '独占标准输入输出的客户端无法共享，管理器不会启动第二个服务。', parent=self.window)
+                                    '普通启动的独占连接无法共享。可自行退出桌面端，再从管理器选择共享启动。', parent=self.window)
                 return
             messagebox.showwarning('请选择进程', '请先刷新并选择一个 App Server。', parent=self.window)
             return
