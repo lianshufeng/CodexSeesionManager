@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 import stat
+import sys
 import uuid
 
 import psutil
@@ -34,6 +35,12 @@ def desktop_paths(desktop):
     for child in desktop.children():
         try:
             args = child.cmdline()
+            if ("--mac-shared-stdio" in args and child.uids().effective == os.getuid()
+                    and Path(child.exe()).resolve() == Path(sys.executable).resolve()):
+                for path in connections(child, "raddr"):
+                    if Path(path).name == "server.sock" and Path(path).with_suffix(".ready").is_file():
+                        paths.add(path)
+                continue
             if (Path(child.exe()).name.lower() == "codex" and child.uids().effective == os.getuid()
                     and any(args[i:i + 2] == ["app-server", "proxy"] for i in range(1, len(args)))):
                 paths.update(connections(child, "raddr"))

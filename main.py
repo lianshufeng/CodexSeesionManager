@@ -81,6 +81,10 @@ def _install_exception_hooks(root) -> None:
 
 
 def main() -> None:
+    if sys.platform == "darwin" and sys.argv[1:2] == ["--mac-shared-stdio"]:
+        from app.services.mac_stdio import run
+        run(sys.argv[2:])
+        return
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--remote-port", type=int, help="Codex 调试端口，默认 9222；0 关闭调试连接")

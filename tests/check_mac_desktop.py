@@ -8,11 +8,12 @@ import sys
 import tempfile
 
 import psutil
+from app.services.mac_stdio import launcher
 
 from app.services.mac_shared_server import SharedRPC, desktop_paths, discover, open_shared
 
 
-async def inspect(app, *, cli=None):
+async def inspect(app, *, cli=None, adapted=False):
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     binary = app / "Contents/MacOS" / info["CFBundleExecutable"]
     version = info["CFBundleShortVersionString"]
@@ -21,7 +22,9 @@ async def inspect(app, *, cli=None):
                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": temp}
         Path(env["CODEX_HOME"]).mkdir(mode=0o700)
         observed_cli = None
-        if cli is not None:
+        if adapted:
+            env["CODEX_CLI_PATH"] = launcher(Path(temp), cli)
+        elif cli is not None:
             server = await asyncio.create_subprocess_exec(
                 str(cli), "app-server", "--listen", "unix://", env=env, cwd=temp,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -48,6 +51,8 @@ async def inspect(app, *, cli=None):
                 for proc in desktop.children():
                     try:
                         args = proc.cmdline()
+                        if "--mac-shared-stdio" in args:
+                            modes.add("stdio-adapter")
                         if "app-server" in args and Path(proc.exe()).name.lower() == "codex":
                             path = Path(proc.exe()).resolve()
                             if path.is_relative_to(app.resolve()):
@@ -71,7 +76,11 @@ async def inspect(app, *, cli=None):
                 if not desktop_paths(desktop):
                     continue
                 for pid, _, owner, _ in discover():
-                    if owner != child.pid or (cli is not None and pid != server.pid):
+                    if owner != child.pid or (cli is not None and not adapted and pid != server.pid):
+                        continue
+                    if adapted and psutil.Process(pid).ppid() not in {
+                        p.pid for p in desktop.children() if "--mac-shared-stdio" in p.cmdline()
+                    }:
                         continue
                     ws, _ = await open_shared(desktop, psutil.Process(pid))
                     rpc = SharedRPC(ws)
@@ -89,7 +98,7 @@ async def inspect(app, *, cli=None):
             return False, observed_cli
         finally:
             await cleanup(child)
-            if cli is not None:
+            if cli is not None and not adapted:
                 await cleanup(server)
 
 
@@ -114,5 +123,7 @@ if __name__ == "__main__":
             print("::notice::Using pinned official CLI only for the isolated listener check")
         print("::notice::Checking automatic desktop discovery without changing the desktop CLI")
         if not asyncio.run(inspect(app, cli=cli))[0]:
-            print("::error::No verified shared desktop App Server. Release blocked.")
-            sys.exit(1)
+            print("::notice::Testing desktop stdio adapter with private Unix socket")
+            if not asyncio.run(inspect(app, cli=cli, adapted=True))[0]:
+                print("::error::No verified shared desktop App Server. Release blocked.")
+                sys.exit(1)

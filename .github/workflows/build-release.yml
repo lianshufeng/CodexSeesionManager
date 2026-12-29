@@ -194,7 +194,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [build, verify]
+    needs: [build, verify, desktop]
     if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
