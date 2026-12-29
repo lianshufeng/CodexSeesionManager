@@ -47,21 +47,18 @@ def desktop_paths(desktop, server=None):
                         continue
                 if Path(child.exe()).resolve() != Path(expected).resolve():
                     continue
-                # 服务可以先绑定临时名称再原子改名，内核仍报告绑定时的路径。
-                # 用双方连接确认同一通道，再从握手标记和启动参数核对可连接地址。
+                # 使用双方实际持有的通道，连接后仍须校验内核返回的服务 PID。
                 peers = connections(child, "raddr")
                 if server is not None:
-                    if server.ppid() != child.pid or len(peers & connections(server, "laddr")) != 1:
+                    peers.intersection_update(connections(server, "laddr"))
+                    if server.ppid() != child.pid or len(peers) != 1:
                         continue
                 for proof in connections(child, "laddr"):
                     if not peers or Path(proof).name != "server.ready":
                         continue
                     path = Path(proof).with_suffix(".sock")
-                    if server is not None:
-                        args = server.cmdline()
-                        if not any(arg == "--listen" and addr.startswith("unix:///")
-                                   and Path(addr[7:]).resolve() == path for arg, addr in zip(args, args[1:])):
-                            continue
+                    if server is not None and not path.is_socket():
+                        continue
                     adapted.add(str(path))
                 continue
             if (Path(child.exe()).name.lower() == "codex" and child.uids().effective == os.getuid()

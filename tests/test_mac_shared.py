@@ -67,10 +67,10 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(shared.desktop_paths(desktop))
             bound.add(str(path.with_suffix(".ready")))
             self.assertEqual(shared.desktop_paths(desktop), {str(path)})
-            if os.name != "nt":
+            with patch.object(Path, "is_socket", return_value=True):
                 self.assertEqual(shared.desktop_paths(desktop, server), {str(path)})
-            server.ppid.return_value = 999
-            self.assertFalse(shared.desktop_paths(desktop, server))
+                server.ppid.return_value = 999
+                self.assertFalse(shared.desktop_paths(desktop, server))
             child.cmdline.return_value[1] = str(main.with_name("other.py"))
             self.assertFalse(shared.desktop_paths(desktop))
 
@@ -160,10 +160,12 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                         if child.returncode is not None:
                             self.fail("适配器在桌面握手后提前退出")
                         paths = shared.connections(adapter, "raddr") & shared.connections(server, "laddr")
-                        ready = any(Path(p).name == "server.ready" for p in shared.connections(adapter, "laddr"))
-                        named = any(Path(p).name == "server.sock" for p in paths)
-                        stage = (f"套接字匹配 common={len(paths)} named={named} ready={ready} "
-                                 f"bound={len(shared.connections(adapter, 'laddr'))} flag={'--mac-shared-stdio' in adapter.cmdline()}")
+                        proofs = [Path(p) for p in shared.connections(adapter, "laddr") if Path(p).name == "server.ready"]
+                        live = any(p.with_suffix(".sock").is_socket() for p in proofs)
+                        expected = manager or desktop.exe()
+                        same = Path(adapter.exe()).resolve() == Path(expected).resolve()
+                        stage = (f"套接字匹配 common={len(paths)} ready={bool(proofs)} live={live} "
+                                 f"exe={same} parent={server.ppid() == child.pid} adapter={child.pid in [p.pid for p in desktop.children()]}")
                         await asyncio.sleep(.1)
                     stage = "身份验证"
                     with patch.object(shared, "desktop_process", return_value=True):
