@@ -110,6 +110,7 @@ jobs:
             build/*.zip
 
       - name: Check actual desktop with an empty temporary profile
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         timeout-minutes: 15
         run: |
           set -euo pipefail

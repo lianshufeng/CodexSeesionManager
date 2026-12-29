@@ -824,8 +824,12 @@ class CorrectTrafficUiAcceptance(unittest.TestCase):
         self.assertTrue(self.window._manual_proxy_kill_pending)
         self.assertEqual(self.window._correct_traffic_button["text"], "重置中 5")
         self.send.assert_not_called()
-        self.root.after(5500, self.root.quit)
-        self.root.mainloop()
+        # 繁忙的运行器上每次 Tk 回调都可能延后，等倒计时真正结束。
+        deadline = time.monotonic() + 12
+        while self.window._correct_traffic_after_id is not None and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(0.01)
+        self.assertIsNone(self.window._correct_traffic_after_id)
         self.send.assert_called_once_with("thread-1")
         self.assertEqual(str(self.window._correct_traffic_button["state"]), "normal")
 
