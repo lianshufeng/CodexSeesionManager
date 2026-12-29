@@ -65,7 +65,7 @@ def launcher(directory, cli):
     return str(wrapper)
 
 
-async def forward(reader, ws, output, on_initialized):
+async def forward(reader, ws, output, on_initialized, trace=None):
     initialization_id = None
     accepted = False
     initialized = False
@@ -77,19 +77,25 @@ async def forward(reader, ws, output, on_initialized):
             message = {} if initialized else json.loads(line)
             if message.get("method") == "initialize":
                 initialization_id = message.get("id")
+                if trace:
+                    trace("initialize")
             elif accepted and followup_id is None and message.get("method"):
                 followup_id = message.get("id")
             await ws.send(line.decode("utf8").rstrip("\r\n"))
             if accepted and not initialized and message.get("method") == "initialized":
                 on_initialized()
                 initialized = True
+        if trace:
+            trace("stdin-eof")
 
     async def outgoing():
         nonlocal accepted, initialized
         async for frame in ws:
             message = json.loads(frame)
-            if initialization_id is not None and message.get("id") == initialization_id and "result" in message:
-                accepted = True
+            if not accepted and initialization_id is not None and message.get("id") == initialization_id:
+                accepted = "result" in message
+                if trace:
+                    trace("accepted" if accepted else "rejected")
             data = json.dumps(message, ensure_ascii=False).encode() + b"\n"
             await asyncio.to_thread(output.write, data)
             await asyncio.to_thread(output.flush)
@@ -98,6 +104,8 @@ async def forward(reader, ws, output, on_initialized):
                     and message.get("id") == followup_id and "result" in message):
                 on_initialized()
                 initialized = True
+        if trace:
+            trace("ws-eof")
 
     tasks = [asyncio.create_task(incoming()), asyncio.create_task(outgoing())]
     try:
@@ -141,7 +149,9 @@ async def serve(args, trace=None):
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as proof:
                     def initialized():
                         proof.bind(str(path.with_suffix(".ready")))
-                    await forward(reader, ws, sys.stdout.buffer, initialized)
+                        if trace:
+                            trace("ready")
+                    await forward(reader, ws, sys.stdout.buffer, initialized, trace)
         finally:
             transport.close()
             if trace and child.returncode is not None:
@@ -207,6 +217,7 @@ def run(args):
         trace("stdio" if command else "passthrough")
         if command:
             import re
+            trace(f"pid-{os.getpid()}-{os.getppid()}")
             for arg in command[1:]:
                 flag = arg.partition("=")[0]
                 if re.fullmatch(r"--[a-z][a-z-]{1,48}", flag):

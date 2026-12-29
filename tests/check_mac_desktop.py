@@ -50,16 +50,25 @@ async def inspect(app, *, cli=None, adapted=False):
         modes = set()
         try:
             desktop = psutil.Process(child.pid)
-            for _ in range(60):
-                await asyncio.sleep(1)
+            # 桌面首次启动可能仍在安装运行时，给共享握手留出额外时间。
+            for _ in range(480 if adapted else 60):
+                await asyncio.sleep(.25 if adapted else 1)
                 if child.returncode is not None:
                     modes.add("desktop-exited")
                     break
+                if adapted:
+                    for marker in Path(temp).glob("launcher-pid-*-*"):
+                        _, _, adapter_pid, parent_pid = marker.name.split("-")
+                        modes.add("direct-parent" if int(parent_pid) == child.pid else "indirect-parent")
+                        if psutil.pid_exists(int(adapter_pid)):
+                            modes.add("adapter-alive")
                 for proc in desktop.children():
                     try:
                         args = proc.cmdline()
                         if "--mac-shared-stdio" in args:
                             modes.add("stdio-adapter")
+                            if Path(proc.exe()).resolve() == Path(sys.executable).resolve():
+                                modes.add("adapter-executable")
                             if desktop_process(desktop):
                                 modes.add("desktop-recognized")
                             if any(Path(p).name == "server.ready" for p in connections(proc, "laddr")):
@@ -68,6 +77,8 @@ async def inspect(app, *, cli=None, adapted=False):
                                 if "app-server" not in candidate.cmdline():
                                     continue
                                 modes.add("server-running")
+                                if candidate.name() == "codex":
+                                    modes.add("server-name")
                                 if connections(proc, "raddr") & connections(candidate, "laddr"):
                                     modes.add("common-socket")
                                 if desktop_paths(desktop, candidate):
@@ -98,8 +109,8 @@ async def inspect(app, *, cli=None, adapted=False):
                                     continue
                                 mode = next((p for p in ("unix", "ws", "stdio", "off") if arg.startswith(p)), "other")
                             modes.add(mode)
-                    except psutil.Error:
-                        pass
+                    except psutil.Error as exc:
+                        modes.add(type(exc).__name__)
                 if not desktop_paths(desktop):
                     continue
                 for pid, _, owner, _ in discover():
@@ -122,7 +133,7 @@ async def inspect(app, *, cli=None, adapted=False):
                         await asyncio.gather(listener, return_exceptions=True)
                         await ws.close()
             if adapted:
-                modes.update(p.name for p in Path(temp).glob("launcher-*"))
+                modes.update(p.name for p in Path(temp).glob("launcher-*") if not p.name.startswith("launcher-pid-"))
             print(f"::warning::Desktop {version} sharing NOT verified. Observed transports: {sorted(modes)}")
             return False, observed_cli
         finally:

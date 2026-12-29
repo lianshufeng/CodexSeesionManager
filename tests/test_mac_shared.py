@@ -173,7 +173,8 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ready = Path(tmp) / "ready"
             async with asyncio.timeout(5):
-                task = asyncio.create_task(forward(reader, ws, output, ready.touch))
+                stages = []
+                task = asyncio.create_task(forward(reader, ws, output, ready.touch, stages.append))
                 reader.feed_data(b'{"method":"initialize","id":1}\n')
                 while not output.getvalue():
                     await asyncio.sleep(.01)
@@ -184,6 +185,7 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                 reader.feed_eof()
                 await task
                 self.assertTrue(ready.is_file())
+                self.assertEqual(stages, ["initialize", "accepted", "stdin-eof"])
                 self.assertEqual(ws.send.await_count, 2)
                 ws.send.assert_awaited_with('{"method":"initialized"}')
 
