@@ -29,14 +29,14 @@ def bundled_cli(exe):
     return matches.pop()
 
 
-def shared_environment(exe, env):
+def shared_environment(exe, env, cli=None):
     from app.services.mac_shared_server import desktop_process
     from app.utils.path_utils import data_root
     import psutil
 
     if any(desktop_process(p) for p in psutil.process_iter(["name"]) if p.info["name"] in ("Codex", "ChatGPT")):
         raise RuntimeError("桌面端已在运行。请先尝试连接已有共享服务，或自行退出桌面端后再启动。")
-    cli = bundled_cli(exe)
+    cli = cli or bundled_cli(exe)
     directory = data_root() / "shared-launch"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if directory.is_symlink() or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
