@@ -2774,12 +2774,14 @@ set /a WAIT_SECONDS=0
 tasklist /FI "PID eq %PID%" /NH | findstr /R /C:" %PID% " >nul
 if not errorlevel 1 (
   set /a WAIT_SECONDS+=1
-  if %WAIT_SECONDS% GEQ 120 goto continue_update
+  if %WAIT_SECONDS% GEQ 120 (
+    echo Update cancelled: application is still running.>"%LOG%"
+    exit /b 1
+  )
   timeout /t 1 /nobreak >nul
   goto wait_app
 )
 
-:continue_update
 if not exist "%SRC%\\" (
   echo Update source does not exist: %SRC%>"%LOG%"
   pause

@@ -130,6 +130,10 @@ jobs:
             throw "Mosquitto was not included in the build."
           }
           Compress-Archive -Path "$env:BUILD_EXE_DIR\*" -DestinationPath "$env:ZIP_PATH" -Force
+          $check = Join-Path $env:RUNNER_TEMP "Windows 更新验收"
+          Expand-Archive -LiteralPath $env:ZIP_PATH -DestinationPath $check
+          $process = Start-Process "$check\codex_session.exe" -WorkingDirectory $check -ArgumentList "--self-test" -WindowStyle Hidden -PassThru
+          if (!$process.WaitForExit(120000) -or $process.ExitCode -ne 0) { throw "Windows ZIP self-test failed" }
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4

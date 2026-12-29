@@ -42,6 +42,16 @@ class PlatformTests(unittest.TestCase):
             self.assertIn("校验失败", window._finish_download_update.call_args.args[1])
             self.assertEqual(list(Path(temp).iterdir()), [])
 
+    def test_windows_update_wait_timeout_aborts_copy(self):
+        from app.ui.proxy_window import ProxyWindow
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, CODEX_SESSION_DATA_DIR=temp), \
+                patch("app.ui.proxy_window.app_root", return_value=Path(temp)):
+            window = ProxyWindow.__new__(ProxyWindow)
+            script = window._write_update_script(Path(temp) / "测试").read_text("utf8")
+            wait = script.split("GEQ 120", 1)[1].split("timeout /t", 1)[0]
+            self.assertIn("exit /b 1", wait)
+            self.assertNotIn("goto continue_update", script)
+
     def test_mac_update_failure_preserves_previous_app(self):
         import subprocess
         from app.services.platform_update import start_mac_update
@@ -57,6 +67,38 @@ class PlatformTests(unittest.TestCase):
                 launch.assert_not_called()
             self.assertEqual(current.read_text("utf8"), "原始版本")
             self.assertFalse(list(Path(temp).glob(".csm-update-*")))
+
+    @unittest.skipUnless(sys.platform == "darwin", "需要 macOS 的更新脚本环境")
+    def test_mac_update_swap_and_rollback(self):
+        import subprocess
+        from app.services.platform_update import start_mac_update
+
+        def fake_unpack(archive, stage):
+            new = stage / "CodexSeesionManager.app"
+            new.mkdir()
+            (new / "version").write_text("新版", encoding="utf8")
+            return new
+
+        for success in (True, False):
+            with self.subTest(success=success), tempfile.TemporaryDirectory(prefix="更新 测试-") as temp:
+                directory = Path(temp).resolve()
+                app = directory / "测试.app"
+                current = app / "Contents/MacOS/CodexSeesionManager"
+                current.parent.mkdir(parents=True)
+                current.touch()
+                (app / "version").write_text("旧版", encoding="utf8")
+                with patch.object(sys, "executable", str(current)), patch.object(sys, "frozen", True, create=True), \
+                        patch("app.services.platform_update.verify_mac_archive", fake_unpack), \
+                        patch("subprocess.Popen") as launch:
+                    start_mac_update(directory / "update.zip")
+                command, = launch.call_args.args
+                # 不等待真实进程，不启动任何应用。只验证临时目录中的替换与恢复。
+                command[2] = command[2].replace('kill -0 "$1"', 'false').replace(
+                    "/usr/bin/open", "/usr/bin/true" if success else "/usr/bin/false")
+                result = subprocess.run(command, cwd=launch.call_args.kwargs["cwd"], timeout=10)
+                self.assertEqual(result.returncode == 0, success)
+                self.assertEqual((app / "version").read_text("utf8"), "新版" if success else "旧版")
+                self.assertEqual(current.exists(), not success)
 
     def test_owned_connection_only(self):
         import asyncio
