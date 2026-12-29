@@ -22,6 +22,7 @@ async def inspect(app, *, cli=None):
         Path(env["CODEX_HOME"]).mkdir(mode=0o700)
         observed_cli = None
         if cli is not None:
+            env["CODEX_CLI_PATH"] = str(cli)
             server = await asyncio.create_subprocess_exec(
                 str(cli), "app-server", "--listen", "unix://", env=env, cwd=temp,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
