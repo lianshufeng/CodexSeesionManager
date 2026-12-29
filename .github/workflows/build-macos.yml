@@ -1,0 +1,58 @@
+name: Build macOS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, feature/macos-support]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Mosquitto
+        run: brew install mosquitto
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install -r requirement.txt
+
+      - name: Compile and unit test
+        run: |
+          python -m compileall -q app main.py mitmdump_entry.py
+          python -m unittest tests.test_platforms -q
+
+      - name: Build application
+        run: |
+          python setup.py build
+          python setup.py bdist_mac
+
+      - name: Upload application
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodexSeesionManager-macos-${{ matrix.arch }}
+          path: |
+            build/**/*.app
+            dist/*.dmg
+            dist/*.zip

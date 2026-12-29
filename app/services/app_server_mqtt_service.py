@@ -6,6 +6,7 @@ import ipaddress
 import json
 import queue
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -23,7 +24,8 @@ import psutil
 from app.services.mosquitto_broker import MosquittoBroker
 from app.services.app_server_pipe_writer import AppServerPipeWriter
 from app.services.file_transfer import FileTransfers, CAPABILITIES
-from app.utils.path_utils import app_root
+from app.utils.path_utils import data_root
+from app.utils.secure_store import protect_secret, unprotect_secret
 
 
 @dataclass(frozen=True)
@@ -46,25 +48,21 @@ class MqttSettings:
 
 class MqttSettingsStore:
     def __init__(self, path: Path | None = None) -> None:
-        self.path = path or app_root() / 'data' / 'app_server_mqtt.json'
+        self.path = path or data_root() / 'data' / 'app_server_mqtt.json'
 
     def load(self) -> MqttSettings:
         if not self.path.exists():
             return MqttSettings()
-        import win32crypt
-
         data = json.loads(self.path.read_text(encoding='utf-8'))
-        password = win32crypt.CryptUnprotectData(bytes.fromhex(data['password']), None, None, None, 1)[1]
-        settings = MqttSettings(data['port'], data['username'], password.decode('utf-8'), data.get('host', '0.0.0.0'))
+        password = unprotect_secret(str(data['password']))
+        settings = MqttSettings(data['port'], data['username'], password, data.get('host', '0.0.0.0'))
         settings.validate()
         return settings
 
     def save(self, settings: MqttSettings) -> None:
-        import win32crypt
-
         settings.validate()
-        encrypted = win32crypt.CryptProtectData(settings.password.encode(), None, None, None, None, 1)
-        payload = {'port': settings.port, 'username': settings.username, 'password': encrypted.hex(), 'host': settings.host}
+        payload = {'port': settings.port, 'username': settings.username,
+                   'password': protect_secret(settings.password), 'host': settings.host}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix('.tmp')
         temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
@@ -1057,6 +1055,8 @@ class AppServerMqttService:
                 self._record('已发布 MQTT 断开状态', f'PID {target.pid} · 尝试 {attempt}')
 
     def _file_as_target(self, files, payload):
+        if sys.platform != "win32":
+            return files.handle(payload)
         import win32api
         import win32con
         import win32security

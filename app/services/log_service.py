@@ -98,6 +98,12 @@ class LogService:
         self._log_root = self._resolve_log_root()
 
     def _resolve_log_root(self) -> Path:
+        import os
+        from app.utils.path_utils import data_root
+        if os.environ.get("CODEX_SESSION_DATA_DIR"):
+            return data_root() / "logs"
+        if sys.platform == "darwin":
+            return Path.home() / "Library" / "Logs" / "CodexSeesionManager"
         argv0 = Path(sys.argv[0]) if sys.argv and sys.argv[0] else None
         if argv0 is not None:
             return argv0.resolve().parent / "logs"

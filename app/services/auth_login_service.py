@@ -209,6 +209,18 @@ class AuthLoginService:
                     return
                 except OSError:
                     pass
+        elif sys.platform == "darwin":
+            chrome_path = next((path for path in (
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                str(Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ) if os.path.exists(path)), "")
+            if chrome_path:
+                try:
+                    subprocess.Popen([chrome_path, "--incognito", "--new-window", authorize_url],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return
+                except OSError:
+                    pass
         webbrowser.open(authorize_url)
 
     def _build_callback_server(self) -> HTTPServer:

@@ -59,7 +59,7 @@ from app.services.codex_retry_service import CodexRetryService
 from app.services.app_server_mqtt_service import AppServerMqttService
 from app.services.quota_recovery_service import QuotaRecoveryService
 from app.ui.app_server_mqtt_window import AppServerMqttWindow
-from app.utils.path_utils import app_root
+from app.utils.path_utils import app_root, data_root
 from tkinter import messagebox, ttk
 
 from app.services.proxy_service import ProxyConfig, ProxyService
@@ -270,7 +270,7 @@ class ProxyWindow:
         self._traffic_status_var = tk.StringVar(value="上行: 0  下行: 0")
         self._token_speed_var = tk.StringVar(value=_IDLE_TOKEN_SPEED_TEXT)
         self._token_speed_updated_at = 0.0
-        self._token_history_service = TokenHistoryService(app_root() / "data" / "token_speed.sqlite3", metric="response_content_tokens_v1")
+        self._token_history_service = TokenHistoryService(data_root() / "data" / "token_speed.sqlite3", metric="response_content_tokens_v1")
         self._token_history_window: TokenHistoryWindow | None = None
         self._token_speed_value = 0.0
         self._service_status_var = tk.StringVar(value="正在准备代理服务…")
@@ -1502,7 +1502,7 @@ class ProxyWindow:
         if not config.s3_address or not config.bucket_name or not config.account or not config.password:
             messagebox.showwarning("云同步", "请先填写云同步配置。", parent=self._cloud_storage_window)
             return None
-        return CloudSyncService(config, root_dir=app_root())
+        return CloudSyncService(config, root_dir=data_root())
 
     def _cloud_sync_config(self) -> CloudSyncConfig:
         return CloudSyncConfig(
@@ -2785,7 +2785,7 @@ del "%~f0" >nul 2>nul
             self._check_update_button.config(text=f"{value}%")
 
     def _updates_dir(self) -> Path:
-        return app_root() / _UPDATES_DIR_NAME
+        return data_root() / _UPDATES_DIR_NAME
 
     def _cleanup_old_update_files(self) -> None:
         updates_dir = self._updates_dir()
@@ -3859,6 +3859,9 @@ del "%~f0" >nul 2>nul
         return [row for row in rows if self._is_supported_codex_executable(row.path)]
 
     def _is_supported_codex_executable(self, path: str) -> bool:
+        if sys.platform == "darwin":
+            normalized_path = path.replace("\\", "/").lower()
+            return normalized_path.endswith("/chatgpt.app/contents/macos/chatgpt") or normalized_path.endswith("/codex")
         normalized_path = path.replace("/", "\\")
         return (
             normalized_path.endswith("\\app\\ChatGPT.exe")
@@ -3868,6 +3871,16 @@ del "%~f0" >nul 2>nul
         )
 
     def _scan_windowsapps_codex(self) -> list[CodexInstallRow]:
+        if sys.platform == "darwin":
+            rows: list[CodexInstallRow] = []
+            for app_dir in (Path("/Applications"), Path.home() / "Applications"):
+                for bundle in (app_dir / "ChatGPT.app", app_dir / "Codex.app"):
+                    executable = bundle / "Contents" / "MacOS" / bundle.stem
+                    if executable.is_file() and self._is_supported_codex_executable(str(executable)):
+                        rows.append(CodexInstallRow(name=bundle.stem, path=str(executable),
+                                                    display_path=str(bundle), size=self._format_size(executable.stat().st_size),
+                                                    version=""))
+            return rows
         base_dir = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps"
         if not base_dir.exists():
             return []

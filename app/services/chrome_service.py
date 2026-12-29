@@ -4,6 +4,7 @@ import socket
 import subprocess
 import time
 import ctypes
+import sys
 from pathlib import Path
 import urllib.request
 
@@ -94,6 +95,11 @@ class ChromeService:
         return False
 
     def _candidate_paths(self) -> list[str]:
+        if sys.platform == "darwin":
+            return [
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                str(Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ]
         program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
         program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
         local_app_data = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
@@ -117,6 +123,8 @@ class ChromeService:
         return which("chrome") or which("chrome.exe")
 
     def _default_user_data_dir(self) -> str | None:
+        if sys.platform == "darwin":
+            return str(Path.home() / "Library/Application Support/Google/Chrome")
         local_app_data = os.environ.get("LOCALAPPDATA")
         if not local_app_data:
             return None
@@ -183,6 +191,11 @@ class ChromeService:
     def is_browser_window_open(self, pid: int | None) -> bool:
         if not pid:
             return False
+        if sys.platform != "win32":
+            try:
+                return psutil.Process(pid).is_running()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                return False
 
         found = {"value": False}
 

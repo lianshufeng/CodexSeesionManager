@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.utils.path_utils import app_root
+from app.utils.path_utils import data_root
 from app.models import CredentialType
 
 
@@ -36,7 +36,7 @@ class AppConfig:
 
 class AppConfigService:
     def __init__(self, config_path: Path | None = None) -> None:
-        self.config_path = config_path or app_root() / "config.json"
+        self.config_path = config_path or data_root() / "config.json"
 
     def exists(self) -> bool:
         return self.config_path.exists()

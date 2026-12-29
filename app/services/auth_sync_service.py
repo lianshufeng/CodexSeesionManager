@@ -12,7 +12,7 @@ import traceback
 from threading import Event, Lock, RLock, Thread
 from typing import Callable
 
-from app.utils.path_utils import app_root
+from app.utils.path_utils import data_root
 from app.models import CREDENTIAL_TYPE_CODEX_AUTH, LoadStrategy, LoginCredentials
 
 
@@ -65,7 +65,7 @@ class AuthSyncService:
     ) -> None:
         user_profile = os.environ.get("USERPROFILE") or str(Path.home())
         self.source_path = source_path or Path(user_profile) / ".codex" / "auth.json"
-        self.target_dir = target_dir or app_root() / "auth"
+        self.target_dir = target_dir or data_root() / "auth"
         self.interval_seconds = interval_seconds
         self._stop_event = Event()
         self._state_lock = Lock()

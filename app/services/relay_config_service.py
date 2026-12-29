@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from app.models import CREDENTIAL_TYPE_RELAY_API, RelayConfig
-from app.utils.path_utils import app_root
+from app.utils.path_utils import data_root
 
 
 _MANAGER_METADATA_KEY = "_codex_session_manager"
@@ -14,7 +14,7 @@ _MANAGER_METADATA_KEY = "_codex_session_manager"
 
 class RelayConfigService:
     def __init__(self, target_dir: Path | None = None) -> None:
-        self.target_dir = target_dir or app_root() / "auth"
+        self.target_dir = target_dir or data_root() / "auth"
 
     def list_relays(self) -> list[RelayConfig]:
         if not self.target_dir.exists():

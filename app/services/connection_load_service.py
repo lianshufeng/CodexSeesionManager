@@ -13,7 +13,7 @@ from threading import RLock
 from app.models import LoadStrategy
 from app.services.auth_cooldown_service import AuthCooldownService
 from app.services.auth_sync_service import AuthFileRow
-from app.utils.path_utils import app_root
+from app.utils.path_utils import data_root
 
 
 class ConnectionLoadService:
@@ -37,7 +37,7 @@ class ConnectionLoadService:
         self._active_counts: Counter[str] = Counter()
         self._last_selected: dict[str, int] = {}
         self._sequence = 0
-        self._affinity_path = affinity_path or app_root() / "data" / "connection_affinity.json"
+        self._affinity_path = affinity_path or data_root() / "data" / "connection_affinity.json"
         self._affinity_load_failed = False
         self._affinities: dict[str, dict[str, object]] = self._load_affinities()
 

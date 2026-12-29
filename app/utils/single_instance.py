@@ -30,6 +30,7 @@ class SingleInstance:
         self.app_dir = app_dir.resolve()
         self.lock_file = self.app_dir / _LOCK_FILE_NAME
         self._mutex_handle: int | None = None
+        self._guard = None
         self._server_socket: socket.socket | None = None
         self._stop_event = threading.Event()
         digest = hashlib.sha256(os.path.normcase(str(self.app_dir)).encode("utf-8")).hexdigest()
@@ -37,6 +38,14 @@ class SingleInstance:
 
     def acquire(self) -> bool:
         if sys.platform != "win32":
+            import fcntl
+            guard = (self.app_dir / ".instance.guard").open("a+b")
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                guard.close()
+                return False
+            self._guard = guard
             return True
         handle = ctypes.windll.kernel32.CreateMutexW(None, False, self._mutex_name)
         last_error = ctypes.windll.kernel32.GetLastError()
@@ -85,7 +94,11 @@ class SingleInstance:
             except OSError:
                 pass
             self._server_socket = None
-        self._remove_lock_file()
+        if self._server_socket is not None or self._guard is not None or self._mutex_handle is not None:
+            self._remove_lock_file()
+        if self._guard is not None:
+            self._guard.close()
+            self._guard = None
         if self._mutex_handle is not None and sys.platform == "win32":
             ctypes.windll.kernel32.CloseHandle(self._mutex_handle)
             self._mutex_handle = None

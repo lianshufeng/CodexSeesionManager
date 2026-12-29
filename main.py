@@ -84,14 +84,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--remote-port", type=int, help="Codex 调试端口，默认 9222；0 关闭调试连接")
     args = parser.parse_known_args()[0]
-    from app.utils.path_utils import app_root
+    from app.utils.path_utils import data_root
     from app.utils.single_instance import SingleInstance
 
-    single_instance = SingleInstance(app_root())
+    directory = data_root()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    single_instance = SingleInstance(directory)
     if single_instance.notify_existing(timeout=0.2):
         return
     if not single_instance.acquire():
-        if not single_instance.notify_existing():
+        if not single_instance.notify_existing() and sys.platform == "win32":
             ctypes.windll.user32.MessageBoxW(
                 None,
                 "程序已在当前目录运行。",
@@ -100,7 +102,7 @@ def main() -> None:
             )
         return
 
-    if not _is_admin():
+    if sys.platform == "win32" and not _is_admin():
         if _show_admin_prompt():
             single_instance.close()
             if _restart_as_admin():

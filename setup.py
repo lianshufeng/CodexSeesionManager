@@ -5,13 +5,14 @@ from pathlib import Path
 from cx_Freeze import setup, Executable
 
 project_root = Path(__file__).resolve().parent
-site_packages_dir = Path(sys.prefix) / "Lib" / "site-packages"
+site_packages_dir = (Path(sys.prefix) / "Lib" / "site-packages" if sys.platform == "win32" else
+                     Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages")
 from app.services.response_token_speed_service import prepare_tokenizer_cache
 from app.services.mosquitto_broker import find_mosquitto
 
 mosquitto_exe = find_mosquitto()
 if mosquitto_exe is None:
-    raise RuntimeError("构建远程状态服务需要 Mosquitto，请先安装或准备 mosquitto/mosquitto.exe")
+    raise RuntimeError("构建远程状态服务需要 Mosquitto，请先安装或准备可执行文件")
 
 tokenizer_cache = project_root / "app/services/tokenizer_cache"
 prepare_tokenizer_cache(tokenizer_cache)
@@ -28,11 +29,14 @@ include_files = [
     ("app/services/timezone_proxy_addon.py", "timezone_proxy_addon.py"),
     ("app/services/timezone_rewrite_service.py", "timezone_rewrite_service.py"),
     ("app/services/language_rewrite_service.py", "language_rewrite_service.py"),
-    ("icon/icon.ico", "icon/icon.ico"),
-    ("icon/tray_icon.ico", "icon/tray_icon.ico"),
 ]
+if sys.platform == "win32":
+    include_files.extend([("icon/icon.ico", "icon/icon.ico"), ("icon/tray_icon.ico", "icon/tray_icon.ico")])
+elif (project_root / "icon/icon.icns").exists():
+    include_files.append(("icon/icon.icns", "icon/icon.icns"))
 if mosquitto_exe is not None:
-    include_files.append((str(mosquitto_exe), "mosquitto/mosquitto.exe"))
+    mosquitto_name = "mosquitto.exe" if sys.platform == "win32" else "mosquitto"
+    include_files.append((str(mosquitto_exe), f"mosquitto/{mosquitto_name}"))
     for dll in mosquitto_exe.parent.glob("*.dll"):
         include_files.append((str(dll), f"mosquitto/{dll.name}"))
     for name in ("NOTICE.md", "edl-v10", "epl-v20", "LICENSE.txt"):
@@ -40,12 +44,8 @@ if mosquitto_exe is not None:
         if license_file.is_file():
             include_files.append((str(license_file), f"mosquitto/{name}"))
 
-mitmproxy_dir = project_root / ".mitmproxy"
-if mitmproxy_dir.exists():
-    include_files.append((str(mitmproxy_dir), ".mitmproxy"))
-
 mitmproxy_windows_dir = site_packages_dir / "mitmproxy_windows"
-if mitmproxy_windows_dir.exists():
+if sys.platform == "win32" and mitmproxy_windows_dir.exists():
     for filename in ("windows-redirector.exe", "WinDivert.dll", "WinDivert.lib", "WinDivert64.sys"):
         file_path = mitmproxy_windows_dir / filename
         if file_path.exists():
@@ -56,16 +56,16 @@ setup(
     version="1.0",
     description="Codex Session Manager",
     executables=[
-        Executable("mitmdump_entry.py", target_name="mitmdump.exe", base="console"),
-        Executable("main.py", target_name="codex_session.exe", base="gui", icon="icon/icon.ico"),
+        Executable("mitmdump_entry.py", target_name="mitmdump.exe" if sys.platform == "win32" else "mitmdump", base="console"),
+        Executable("main.py", target_name="codex_session.exe" if sys.platform == "win32" else "CodexSeesionManager", base="gui", icon="icon/icon.ico" if sys.platform == "win32" else None),
     ],
     options={
         "build_exe": {
-            "build_exe": os.environ.get("BUILD_EXE_DIR", str(project_root / "build" / "exe.win-amd64-3.11")),
+            "build_exe": os.environ.get("BUILD_EXE_DIR", str(project_root / "build" / ("exe.win-amd64-3.13" if sys.platform == "win32" else "exe.macosx"))),
             "include_files": include_files,
-            "include_msvcr": True,
-            "includes": ["frida._frida", "win32crypt"],
-            "packages": ["mitmproxy", "mitmproxy_rs", "mitmproxy_windows", "psutil", "websocket", "pystray", "PIL", "app", "tiktoken", "tiktoken_ext", "tzdata", "playwright", "pyotp", "frida", "amqtt"],
+            "include_msvcr": sys.platform == "win32",
+            "includes": ["frida._frida"] + (["win32crypt"] if sys.platform == "win32" else []),
+            "packages": ["mitmproxy", "mitmproxy_rs"] + (["mitmproxy_windows"] if sys.platform == "win32" else []) + ["psutil", "websocket", "pystray", "PIL", "app", "tiktoken", "tiktoken_ext", "tzdata", "playwright", "pyotp", "frida", "amqtt"],
             "excludes": []  # 不需要的库可以排除掉
         }
     }

@@ -7,6 +7,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 from pathlib import Path
 
 from app.utils.path_utils import app_root
@@ -18,6 +19,12 @@ def find_mosquitto() -> Path | None:
         Path(os.environ.get('LOCALAPPDATA', '')) / 'CodexSessionManager' / 'mosquitto' / 'mosquitto.exe',
         Path(os.environ.get('ProgramFiles', '')) / 'mosquitto' / 'mosquitto.exe',
     ]
+    if sys.platform == "darwin":
+        candidates.extend([
+            app_root() / 'mosquitto' / 'mosquitto',
+            Path('/opt/homebrew/bin/mosquitto'),
+            Path('/usr/local/bin/mosquitto'),
+        ])
     if executable := shutil.which('mosquitto'):
         candidates.append(Path(executable))
     return next((path for path in candidates if path.is_file()), None)

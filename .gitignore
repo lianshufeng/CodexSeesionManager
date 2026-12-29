@@ -19,6 +19,8 @@
 *.pyc
 /app/services/tokenizer_cache
 /tests/*
+!/tests/run_isolated.py
+!/tests/test_platforms.py
 !/tests/test_browser_auth.py
 !/tests/test_quota_recovery.py
 !/tests/test_app_server_auto_start.py

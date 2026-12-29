@@ -12,7 +12,7 @@ from app.services.auth_sync_service import AuthSyncService
 from app.services.auth_usage_service import AuthUsageService
 from app.utils.chatgpt_usage_fetcher import ChatGPTUsageFetcher
 from app.utils.codex_warmup_client import CodexWarmupClient, WarmupRejected
-from app.utils.path_utils import app_root
+from app.utils.path_utils import data_root
 
 
 DEFAULT_WARMUP_MODEL = "gpt-6-luna"
@@ -29,7 +29,7 @@ class QuotaWarmupService:
         self.usage = usage
         self.client = client or CodexWarmupClient()
         self.fetcher = fetcher or ChatGPTUsageFetcher()
-        self.state_path = state_path or app_root() / "data" / "quota_warmup.json"
+        self.state_path = state_path or data_root() / "data" / "quota_warmup.json"
         self._stop = Event()
         self._lock = Lock()
         self._check_lock = Lock()

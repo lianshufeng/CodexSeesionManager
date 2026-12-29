@@ -1,0 +1,38 @@
+"""在临时副本中验收，避免读取开发目录里的运行数据。"""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def run():
+    root = Path(__file__).resolve().parents[1]
+    with tempfile.TemporaryDirectory(prefix="csm-test-") as temp:
+        base = Path(temp)
+        work = base / "src"
+        home = base / "home"
+        home.mkdir()
+        paths = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "app", "tests", "icon", "main.py", "mitmdump_entry.py"],
+            cwd=root,
+        ).decode("utf-8").split("\0")
+        for name in filter(None, paths):
+            dest = work / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / name, dest)
+        env = {k: v for k, v in os.environ.items() if k.upper() in {
+            "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL",
+            "TCL_LIBRARY", "TK_LIBRARY", "CONDA_PREFIX", "SYSTEMDRIVE",
+        }}
+        env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
+                   TMP=temp, TEMP=temp, TMPDIR=temp, CODEX_HOME=str(home / ".codex"),
+                   CODEX_SESSION_DATA_DIR=str(work), PYTHONUTF8="1", PYTHONNOUSERSITE="1",
+                   CODEX_TOKEN_LEDGER_PATH=str(base / "ledger.sqlite3"), NO_PROXY="*")
+        return subprocess.call([sys.executable, "-B", "-m", "unittest", "discover",
+                                "-s", "tests", "-v", *sys.argv[1:]], cwd=work, env=env)
+
+
+if __name__ == "__main__":
+    sys.exit(run())

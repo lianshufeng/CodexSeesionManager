@@ -54,7 +54,8 @@ class ProxyService:
         return Path(__file__).resolve().parents[2]
 
     def certificate_dir(self) -> Path:
-        return self._app_root() / ".mitmproxy"
+        from app.utils.path_utils import data_root
+        return data_root() / ".mitmproxy"
 
     def certificate_files(self) -> dict[str, Path]:
         cert_dir = self.certificate_dir()
@@ -109,18 +110,18 @@ class ProxyService:
         cert_path = self.certificate_files()["cer"]
         if not cert_path.exists():
             return False, "未找到 mitmproxy 证书，先启动一次代理生成证书。"
-        command = [
-            "certutil",
-            "-user",
-            "-addstore",
-            "Root",
-            str(cert_path),
-        ]
+        if sys.platform == "darwin":
+            command = ["security", "add-trusted-cert", "-d", "-r", "trustRoot",
+                       "-k", str(Path.home() / "Library/Keychains/login.keychain-db"), str(cert_path)]
+        else:
+            command = ["certutil", "-user", "-addstore", "Root", str(cert_path)]
         result = subprocess.run(command, capture_output=True)
         if result.returncode != 0:
             message = self._decode_output(result.stderr).strip() or self._decode_output(result.stdout).strip() or "证书安装失败"
             return False, message
         self._log(f"证书安装成功: {cert_path}")
+        if sys.platform == "darwin":
+            return True, "证书已安装到当前用户钥匙串。"
         return True, "证书已安装到当前用户的受信任根证书存储。"
 
     def certificate_thumbprint(self) -> str:
@@ -145,6 +146,12 @@ class ProxyService:
         thumbprint = self.certificate_thumbprint()
         if not thumbprint:
             return False
+        if sys.platform == "darwin":
+            result = subprocess.run(
+                ["security", "find-certificate", "-a", "-Z", str(Path.home() / "Library/Keychains/login.keychain-db")],
+                capture_output=True,
+            )
+            return result.returncode == 0 and thumbprint.encode("ascii") in result.stdout.upper()
         thumbprint = thumbprint.replace("'", "''")
         result = subprocess.run(
             [
@@ -168,19 +175,20 @@ class ProxyService:
         self._log(
             f"运行环境: frozen={getattr(sys, 'frozen', False)} argv0={sys.argv[0]} executable={sys.executable}"
         )
-        candidates.append(Path(sys.argv[0]).resolve().with_name("mitmdump.exe"))
+        executable_name = "mitmdump.exe" if sys.platform == "win32" else "mitmdump"
+        candidates.append(Path(sys.argv[0]).resolve().with_name(executable_name))
         if getattr(sys, "frozen", False):
-            candidates.append(Path(__file__).resolve().parents[3] / "mitmdump.exe")
-        candidates.append(Path(sys.executable).with_name("mitmdump.exe"))
+            candidates.append(Path(__file__).resolve().parents[3] / executable_name)
+        candidates.append(Path(sys.executable).with_name(executable_name))
         if not getattr(sys, "frozen", False):
-            candidates.append(Path(sys.prefix) / "Scripts" / "mitmdump.exe")
+            candidates.append(Path(sys.prefix) / ("Scripts" if sys.platform == "win32" else "bin") / executable_name)
         for script in candidates:
             if script.exists():
                 return [str(script)]
         located = shutil.which("mitmdump") or shutil.which("mitmdump.exe")
         if located:
             return [located]
-        raise RuntimeError("未找到 mitmdump.exe，请先安装 mitmproxy")
+        raise RuntimeError("未找到 mitmdump，请先安装 mitmproxy")
 
     def _proxy_logger_script(self) -> Path:
         candidate = Path(sys.argv[0]).resolve().with_name("proxy_logger_addon.py")
@@ -190,6 +198,7 @@ class ProxyService:
 
     def _process_environment(self) -> dict[str, str]:
         env = os.environ.copy()
+        env.setdefault("CODEX_TOKEN_LEDGER_PATH", str(self.certificate_dir().parent / "data" / "token_statistics_outbox.sqlite3"))
         if not getattr(sys, "frozen", False):
             env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(self._app_root()), env.get("PYTHONPATH"))))
         return env

@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from app.utils.path_utils import app_root
+from app.utils.path_utils import data_root
 
 
 _VERSION_PREFIX_PATTERN = re.compile(r"^(\d{8})_(\d+)/$")
@@ -43,7 +43,7 @@ class CloudSyncFile:
 class CloudSyncService:
     def __init__(self, config: CloudSyncConfig, root_dir: Path | None = None) -> None:
         self.config = config
-        self.root_dir = root_dir or app_root()
+        self.root_dir = root_dir or data_root()
         self.auth_dir = self.root_dir / "auth"
 
     def list_versions(self) -> list[CloudSyncVersion]:
