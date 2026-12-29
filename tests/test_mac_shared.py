@@ -160,7 +160,7 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                     async with asyncio.TaskGroup() as tasks:
                         listener = tasks.create_task(rpc.receive())
                         await rpc.initialize()
-                        reply = await rpc.call("thread/start", {"ephemeral": True, "cwd": tmp})
+                        reply = await rpc.call("thread/start", {"ephemeral": False, "cwd": tmp})
                         self.assertIn("result", reply)
                         tid = reply["result"]["thread"]["id"]
                         self.assertIn(tid, await rpc.loaded())
@@ -173,6 +173,8 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                             await other.initialize()
                             self.assertIn(tid, await other.loaded())
                             result = await other.call("thread/resume", {"threadId": tid, "excludeTurns": True})
+                            if "error" in result:
+                                print("::error::thread/resume " + str(result["error"].get("message"))[:200])
                             self.assertEqual(result.get("result", {}).get("thread", {}).get("id"), tid,
                                              "第二个客户端无法订阅已加载的会话")
                             self.assertIn(tid, await rpc.loaded())
@@ -183,6 +185,10 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(shared, "desktop_process", return_value=True):
                     with self.assertRaises(RuntimeError):
                         shared.shared_path(desktop, server)
+            except ExceptionGroup as group:
+                for error in group.exceptions:
+                    print("::error::共享连接测试 " + type(error).__name__ + " " + str(error)[:240])
+                raise
             finally:
                 if child.returncode is None:
                     child.terminate()

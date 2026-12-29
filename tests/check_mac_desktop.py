@@ -12,13 +12,30 @@ import psutil
 from app.services.mac_shared_server import SharedRPC, desktop_paths, discover, open_shared
 
 
-async def inspect(app):
+async def inspect(app, *, with_daemon=False):
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     binary = app / "Contents/MacOS" / info["CFBundleExecutable"]
     version = info["CFBundleShortVersionString"]
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="csm-profile-") as temp:
         env = {"HOME": temp, "CFFIXED_USER_HOME": temp, "CODEX_HOME": f"{temp}/.codex",
                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": temp}
+        if with_daemon:
+            cli = app / "Contents/Resources/codex"
+            if not cli.is_file():
+                print("::error::Desktop CLI unavailable")
+                return False
+            server = await asyncio.create_subprocess_exec(
+                str(cli), "app-server", "--listen", "unix://", env=env, cwd=temp,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            control = Path(env["CODEX_HOME"]) / "app-server-control/app-server-control.sock"
+            for _ in range(100):
+                if control.is_socket() or server.returncode is not None:
+                    break
+                await asyncio.sleep(.1)
+            if not control.is_socket():
+                await cleanup(server)
+                print("::error::Official Unix listener unavailable")
+                return False
         child = await asyncio.create_subprocess_exec(
             str(binary), f"--user-data-dir={temp}/profile", env=env, cwd=temp,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -60,24 +77,34 @@ async def inspect(app):
                         await rpc.initialize()
                         await rpc.loaded()
                         print(f"::notice::Desktop {version} shared PID verified with official API")
-                        return
+                        return True
                     finally:
                         listener.cancel()
                         await asyncio.gather(listener, return_exceptions=True)
                         await ws.close()
             print(f"::warning::Desktop {version} sharing NOT verified. Observed transports: {sorted(modes)}")
-            sys.exit(1)
+            return False
         finally:
-            if child.returncode is None:
-                child.terminate()
-                try:
-                    await asyncio.wait_for(child.wait(), 8)
-                except TimeoutError:
-                    child.kill()
-                    await child.wait()
+            await cleanup(child)
+            if with_daemon:
+                await cleanup(server)
+
+
+async def cleanup(child):
+    if child.returncode is None:
+        child.terminate()
+        try:
+            await asyncio.wait_for(child.wait(), 8)
+        except TimeoutError:
+            child.kill()
+            await child.wait()
 
 
 if __name__ == "__main__":
     if sys.platform != "darwin" or os.getenv("GITHUB_ACTIONS") != "true":
         sys.exit("仅用于隔离的 macOS CI")
-    asyncio.run(inspect(Path(sys.argv[1])))
+    app = Path(sys.argv[1])
+    if not asyncio.run(inspect(app)):
+        print("::notice::Testing whether the desktop joins an existing official Unix listener")
+        if not asyncio.run(inspect(app, with_daemon=True)):
+            sys.exit(1)

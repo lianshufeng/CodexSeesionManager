@@ -971,7 +971,10 @@ class FirstTextEventAcceptance(unittest.IsolatedAsyncioTestCase):
         addon._observe_first_text(flow, {"type": "response.output_text.delta", "delta": "ok"}, started + 12, "http")
         await asyncio.sleep(0)
         addon._apply_first_text_timeout.assert_not_awaited()
-        addon._report_first_text_delay.assert_awaited_once_with("token-a", started, 12)
+        addon._report_first_text_delay.assert_awaited_once()
+        token, created, delay = addon._report_first_text_delay.await_args.args
+        self.assertEqual((token, created), ("token-a", started))
+        self.assertAlmostEqual(delay, 12, places=6)
 
     async def test_terminal_or_tool_before_deadline_disarms_timeout(self):
         addon, flow = self.addon, self.flow
