@@ -53,13 +53,11 @@ def desktop_paths(desktop, server=None):
                     peers.intersection_update(connections(server, "laddr"))
                     if server.ppid() != child.pid or len(peers) != 1:
                         continue
-                for proof in connections(child, "laddr"):
+                proofs = connections(child, "laddr")
+                for proof in proofs:
                     if not peers or Path(proof).name != "server.ready":
                         continue
-                    path = Path(proof).with_suffix(".sock")
-                    if server is not None and not path.is_socket():
-                        continue
-                    adapted.add(str(path))
+                    adapted.update(peers)
                 continue
             if (Path(child.exe()).name.lower() == "codex" and child.uids().effective == os.getuid()
                     and any(args[i:i + 2] == ["app-server", "proxy"] for i in range(1, len(args)))):
