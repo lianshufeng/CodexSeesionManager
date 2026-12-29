@@ -266,8 +266,8 @@ class ProxyLoggerAddon:
             return False
         local_addr = getattr(client_conn, "sockname", None)
         remote_addr = getattr(client_conn, "peername", None)
-        if not self._reset_tcp_connection(local_addr, remote_addr):
-            return False
+        if sys.platform != "win32" or not self._reset_tcp_connection(local_addr, remote_addr):
+            return self._close_owned_connection(client_conn)
         try:
             flow.live = False
         except Exception:
@@ -278,6 +278,41 @@ class ProxyLoggerAddon:
             f"id={getattr(flow, 'id', '')}"
         )
         return True
+
+    def _close_owned_connection(self, client):
+        loop = self._first_text_loop
+        if loop is None or not loop.is_running():
+            return False
+
+        def close():
+            handler = ctx.master.addons.get("proxyserver").connections.get(client.id)
+            transport = handler.transports.get(client) if handler else None
+            if not transport or not transport.writer or transport.writer.is_closing():
+                return False
+            transport.writer.close()
+            return True
+
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if current is loop:
+            return close()
+
+        async def on_loop():
+            return close()
+
+        callback = on_loop()
+        try:
+            task = asyncio.run_coroutine_threadsafe(callback, loop)
+        except RuntimeError:
+            callback.close()
+            return False
+        try:
+            return task.result(timeout=2)
+        except (TimeoutError, RuntimeError, OSError):
+            task.cancel()
+            return False
 
     def _reset_tcp_connection(self, local_addr, remote_addr) -> bool:
         if sys.platform != "win32" or not local_addr or not remote_addr:

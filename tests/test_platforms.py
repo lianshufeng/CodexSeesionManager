@@ -11,6 +11,26 @@ from app.services.app_config_service import AppConfig, AppConfigService
 
 
 class PlatformTests(unittest.TestCase):
+    def test_owned_connection_only(self):
+        import asyncio
+        from unittest.mock import Mock
+        from app.services import proxy_logger_addon as proxy
+
+        async def verify():
+            addon = proxy.ProxyLoggerAddon.__new__(proxy.ProxyLoggerAddon)
+            addon._first_text_loop = asyncio.get_running_loop()
+            client, unrelated = Mock(id="old"), Mock(id="other")
+            writer = Mock()
+            writer.is_closing.return_value = False
+            handler = Mock(transports={client: Mock(writer=writer)})
+            with patch.object(proxy, "ctx") as ctx:
+                ctx.master.addons.get.return_value.connections = {"old": handler}
+                self.assertFalse(addon._close_owned_connection(unrelated))
+                self.assertTrue(await asyncio.to_thread(addon._close_owned_connection, client))
+                writer.close.assert_called_once()
+
+        asyncio.run(verify())
+
     def test_old_portable_auth(self):
         import json
         from app.models import LoadStrategy

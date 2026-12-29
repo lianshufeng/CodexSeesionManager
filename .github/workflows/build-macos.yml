@@ -54,6 +54,7 @@ jobs:
           echo "$PWD" >> "$GITHUB_PATH"
 
       - name: Install dependencies
+        id: dependencies
         run: |
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install -r requirement.txt
@@ -69,6 +70,7 @@ jobs:
           python tests/run_isolated.py
 
       - name: Build application
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
           set -o pipefail
           bash build.sh 2>&1 | tee "$RUNNER_TEMP/pack.log" || {

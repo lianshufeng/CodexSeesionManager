@@ -46,7 +46,9 @@ def run():
         print(result.stderr, file=sys.stderr)
         if result.returncode:
             for line in result.stderr.splitlines():
-                if line.startswith(("FAIL:", "ERROR:", "AssertionError:", "ModuleNotFoundError:")):
+                if line.startswith(("FAIL:", "ERROR:", "AssertionError:", "ModuleNotFoundError:",
+                                    "RuntimeError:", "FileNotFoundError:", "TimeoutError:", "ImportError:",
+                                    "TypeError:", "AttributeError:", "_tkinter.TclError:", "OSError:")):
                     print("::error::" + line[:400].replace("%", "%25"))
         return result.returncode
 
