@@ -31,6 +31,7 @@ import psutil
 from PIL import Image
 
 from app.version import APP_VERSION
+from app.services.platform_update import select_asset, start_mac_update
 from app.services.auth_login_service import AuthLoginResult, AuthLoginService
 from app.services.auth_sync_service import AuthFileRow, AuthSyncService
 from app.services.auth_cooldown_service import AuthCooldownService
@@ -128,6 +129,9 @@ class ProxyWindow:
         self._app_server_mqtt = AppServerMqttService()
         self._app_server_mqtt_window: AppServerMqttWindow | None = None
         self.service = ProxyService()
+        if sys.platform == "darwin":
+            self.service.config.host = "127.0.0.1"
+            self.service.config.use_upstream_proxy = False
         self._timezone_proxies: list[TimezoneProxyService] = []
         self._timezone_launch_busy = False
         self._timezone_launch_cancel = Event()
@@ -805,7 +809,11 @@ class ProxyWindow:
     def _auto_start_with_certificate_check_worker(self) -> None:
         try:
             cert_path = self.service.certificate_files()["cer"]
-            if cert_path.exists() and not self.service.is_certificate_installed():
+            if sys.platform == "darwin":
+                if not cert_path.exists() or not self.service.is_certificate_installed():
+                    self._post_ui(lambda: messagebox.showinfo(
+                        "代理证书", "代理启动后，请点击“一键安装证书”，确认当前用户的钥匙串授权。"))
+            elif cert_path.exists() and not self.service.is_certificate_installed():
                 ok, message = self.service.install_certificate()
                 if ok:
                     print(f"[ProxyWindow] 启动时自动安装证书成功: {cert_path}", flush=True)
@@ -2507,6 +2515,7 @@ class ProxyWindow:
                 latest_url = str(payload.get("html_url") or "").strip() or _RELEASES_URL
                 asset = self._select_release_asset(payload)
                 if asset is not None:
+                    self._update_digest = asset["digest"]
                     asset_name = str(asset.get("name") or "").strip()
                     asset_url = str(asset.get("browser_download_url") or "").strip()
             if not latest_tag:
@@ -2601,23 +2610,7 @@ class ProxyWindow:
         return value
 
     def _select_release_asset(self, payload: dict[str, object]) -> dict[str, object] | None:
-        assets = payload.get("assets")
-        if not isinstance(assets, list):
-            return None
-
-        candidates = [asset for asset in assets if isinstance(asset, dict) and asset.get("browser_download_url")]
-        if not candidates:
-            return None
-
-        for asset in candidates:
-            name = str(asset.get("name") or "").lower()
-            if name.endswith(".zip") and "windows" in name:
-                return asset
-        for asset in candidates:
-            name = str(asset.get("name") or "").lower()
-            if name.endswith(".zip"):
-                return asset
-        return candidates[0]
+        return select_asset(payload)
 
     def _download_update(self, asset_name: str, asset_url: str) -> None:
         if self._downloading_update:
@@ -2642,6 +2635,7 @@ class ProxyWindow:
                 headers={"User-Agent": f"CodexSeesionManager/{APP_VERSION}"},
             )
             with self._open_update_url(request, timeout=60) as response, temp_path.open("wb") as target:
+                digest = sha256()
                 total_size = int(response.headers.get("Content-Length") or 0)
                 downloaded = 0
                 last_percent = -1
@@ -2650,14 +2644,23 @@ class ProxyWindow:
                     if not chunk:
                         break
                     target.write(chunk)
+                    digest.update(chunk)
                     downloaded += len(chunk)
                     if total_size > 0:
                         percent = min(100, int(downloaded * 100 / total_size))
                         if percent != last_percent:
                             last_percent = percent
                             self._post_update_progress(percent)
-            temp_path.replace(download_path)
-        except (HTTPError, URLError, TimeoutError, OSError) as exc:
+            if "sha256:" + digest.hexdigest() != self._update_digest:
+                temp_path.unlink(missing_ok=True)
+                raise OSError("安装包校验失败，已取消更新")
+            if sys.platform == "darwin":
+                self._post_ui(lambda: self._update_status_var.set("正在验证新版本…"))
+                temp_path.replace(download_path)
+                start_mac_update(download_path)
+            else:
+                temp_path.replace(download_path)
+        except (HTTPError, URLError, TimeoutError, OSError, RuntimeError) as exc:
             error = str(exc)
 
         try:
@@ -2674,6 +2677,9 @@ class ProxyWindow:
             return
 
         self._update_status_var.set("更新包下载完成")
+        if sys.platform == "darwin":
+            self._shutdown_for_update()
+            return
         self._install_update(download_path)
 
     def _install_update(self, download_path: Path) -> None:
@@ -3672,11 +3678,12 @@ del "%~f0" >nul 2>nul
         dialog.wait_window()
 
     def _list_codex_process_rows(self) -> list[CodexProcessRow]:
-        target_names = {"codex.exe", "chatgpt.exe"}
+        target_names = {"Codex", "ChatGPT"} if sys.platform == "darwin" else {"codex.exe", "chatgpt.exe"}
         root_processes: list[psutil.Process] = []
         for process in psutil.process_iter(["name"]):
             try:
-                if str(process.info.get("name") or "").lower() in target_names:
+                name = str(process.info.get("name") or "")
+                if (name if sys.platform == "darwin" else name.lower()) in target_names:
                     root_processes.append(process)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
@@ -3707,6 +3714,14 @@ del "%~f0" >nul 2>nul
         failed_messages: list[str] = []
         ordered_process_ids = sorted(process_ids, key=lambda pid: item_depths.get(str(pid), 0), reverse=True)
         for process_id in ordered_process_ids:
+            if sys.platform == "darwin":
+                try:
+                    psutil.Process(process_id).terminate()
+                except psutil.NoSuchProcess:
+                    pass
+                except psutil.Error as exc:
+                    failed_messages.append(str(exc))
+                continue
             result = subprocess.run(
                 ["taskkill", "/pid", str(process_id), "/t", "/f"],
                 capture_output=True,
@@ -3859,6 +3874,11 @@ del "%~f0" >nul 2>nul
         return len(auth_rows) + len(relay_rows)
 
     def _scan_codex_installs(self) -> list[CodexInstallRow]:
+        if sys.platform == "darwin":
+            from app.services.macos_launch import installations
+            return [CodexInstallRow(name=name, path=str(binary), display_path=str(display),
+                                    size=self._format_size(binary.stat().st_size), version=version)
+                    for name, binary, display, version in installations()]
         rows: list[CodexInstallRow] = []
         rows.extend(self._scan_windowsapps_codex())
         rows.extend(self._scan_node_codex())
@@ -3877,16 +3897,6 @@ del "%~f0" >nul 2>nul
         )
 
     def _scan_windowsapps_codex(self) -> list[CodexInstallRow]:
-        if sys.platform == "darwin":
-            rows: list[CodexInstallRow] = []
-            for app_dir in (Path("/Applications"), Path.home() / "Applications"):
-                for bundle in (app_dir / "ChatGPT.app", app_dir / "Codex.app"):
-                    executable = bundle / "Contents" / "MacOS" / bundle.stem
-                    if executable.is_file() and self._is_supported_codex_executable(str(executable)):
-                        rows.append(CodexInstallRow(name=bundle.stem, path=str(executable),
-                                                    display_path=str(bundle), size=self._format_size(executable.stat().st_size),
-                                                    version=""))
-            return rows
         base_dir = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps"
         if not base_dir.exists():
             return []
@@ -4838,7 +4848,7 @@ del "%~f0" >nul 2>nul
             return
         rows = list(self._rows_by_item.values())
         launch_row = next(
-            (row for row in rows if Path(row.path).name.lower() == "chatgpt.exe"),
+            (row for row in rows if Path(row.path).name in {"Codex", "ChatGPT"} or Path(row.path).name.lower() == "chatgpt.exe"),
             None,
         )
         if launch_row is None:
@@ -5138,7 +5148,7 @@ del "%~f0" >nul 2>nul
         for process in psutil.process_iter(["name", "cmdline"]):
             try:
                 name = (process.info["name"] or "").lower()
-                if name == "chatgpt.exe" or (
+                if (sys.platform == "darwin" and process.info["name"] in {"Codex", "ChatGPT"}) or name == "chatgpt.exe" or (
                     name == "codex.exe" and (
                         "app-server" in (process.info["cmdline"] or [])
                         or not self._is_cli_codex_executable(Path(row.path))
@@ -5312,6 +5322,14 @@ del "%~f0" >nul 2>nul
         current_dir = str(exe.parent)
         print(f"[ProxyWindow] 启动外部程序: {exe.name}", flush=True)
         if self._is_cli_codex_executable(exe):
+            if sys.platform == "darwin":
+                from app.services.macos_launch import launch_terminal
+                try:
+                    launch_terminal(exe, env, (*proxy_env_keys, "NO_PROXY", "no_proxy"))
+                except subprocess.SubprocessError as exc:
+                    messagebox.showerror("终端启动失败", str(exc))
+                    return False
+                return True
             subprocess.Popen(
                 f'cmd.exe /k ""{exe}""',
                 cwd=current_dir,
@@ -5381,6 +5399,8 @@ del "%~f0" >nul 2>nul
         return True
 
     def _is_cli_codex_executable(self, path: Path) -> bool:
+        if sys.platform == "darwin":
+            return path.name == "codex" and path.parent.name != "MacOS"
         normalized_path = str(path).replace("/", "\\").lower()
         return path.name.lower() == "codex.exe" and normalized_path.endswith("\\codex\\codex.exe")
 

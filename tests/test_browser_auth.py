@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 import tempfile
 import tkinter as tk
@@ -184,7 +185,7 @@ class BrowserAuthAcceptance(unittest.TestCase):
 
     def test_missing_totp_waits_for_user_and_untrusted_origin_is_not_filled(self):
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(channel="chrome", headless=True)
+            browser = _test_browser(playwright)
             try:
                 page = browser.new_page()
                 page.route("https://login.test/**", lambda route: route.fulfill(
@@ -236,7 +237,7 @@ class BrowserAuthAcceptance(unittest.TestCase):
         values = []
         statuses = []
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(channel="chrome", headless=True)
+            browser = _test_browser(playwright)
             try:
                 context = browser.new_context()
                 page = context.new_page()
@@ -265,6 +266,13 @@ class BrowserAuthAcceptance(unittest.TestCase):
                 context.close()
             finally:
                 browser.close()
+
+
+def _test_browser(playwright):
+    executable = os.environ.get("CSM_TEST_CHROMIUM")
+    if executable:
+        return playwright.chromium.launch(executable_path=executable, headless=True)
+    return playwright.chromium.launch(channel="chrome", headless=True)
 
 
 if __name__ == "__main__":

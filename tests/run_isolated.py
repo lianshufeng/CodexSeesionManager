@@ -27,6 +27,14 @@ def run():
             "TCL_LIBRARY", "TK_LIBRARY", "CONDA_PREFIX", "SYSTEMDRIVE",
             "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
         }}
+        if os.environ.get("CSM_TEST_CHROMIUM"):
+            env["CSM_TEST_CHROMIUM"] = os.environ["CSM_TEST_CHROMIUM"]
+        cache = root / "app/services/tokenizer_cache"
+        for resource in cache.glob("????????????????????????????????????????"):
+            if resource.is_file() and all(c in "0123456789abcdef" for c in resource.name):
+                target = work / resource.relative_to(root)
+                target.parent.mkdir(exist_ok=True)
+                shutil.copyfile(resource, target)
         env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
                    TMP=temp, TEMP=temp, TMPDIR=temp, CODEX_HOME=str(home / ".codex"),
                    CODEX_SESSION_DATA_DIR=str(work), PYTHONUTF8="1", PYTHONNOUSERSITE="1",

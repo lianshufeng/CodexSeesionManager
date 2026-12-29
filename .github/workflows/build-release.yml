@@ -1,9 +1,10 @@
-name: Build and Release Windows EXE
+name: Build and Release Windows and macOS
 
 on:
   push:
     branches:
       - master
+      - feature/macos-support
   workflow_dispatch:
     inputs:
       release_name:
@@ -17,12 +18,23 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
+  macos:
+    uses: ./.github/workflows/build-macos.yml
+
   build:
     name: Build Windows EXE
     runs-on: windows-2022
+    timeout-minutes: 40
+    outputs:
+      tag: ${{ steps.vars.outputs.tag_name }}
+      title: ${{ steps.vars.outputs.release_name }}
 
     steps:
       - name: Checkout
@@ -65,6 +77,8 @@ jobs:
       - name: Prepare build variables
         id: vars
         shell: pwsh
+        env:
+          RELEASE_TITLE: ${{ inputs.release_name }}
         run: |
           $chinaTimeZone = [TimeZoneInfo]::FindSystemTimeZoneById("China Standard Time")
           $now = [TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::UtcNow, $chinaTimeZone)
@@ -74,7 +88,7 @@ jobs:
           if ($tagName -notmatch '^v?\d+\.\d+\.\d+(?:[-+].*)?$') {
             throw "APP_VERSION must use semantic version format like 1.2.3. Got: $tagName"
           }
-          $releaseName = "${{ inputs.release_name }}"
+          $releaseName = "$env:RELEASE_TITLE"
           if ([string]::IsNullOrWhiteSpace($releaseName)) {
             $releaseName = $tagName
           }
@@ -88,6 +102,15 @@ jobs:
       - name: Build executable
         shell: pwsh
         run: python setup.py build
+
+      - name: Windows isolated tests
+        shell: pwsh
+        run: |
+          python tests/run_isolated.py
+          if ($LASTEXITCODE) { throw "Windows regression tests failed" }
+          if (Test-Path "$env:BUILD_EXE_DIR\.mitmproxy") { throw "Unexpected certificate directory" }
+          $process = Start-Process "$env:BUILD_EXE_DIR\codex_session.exe" -ArgumentList "--self-test" -WindowStyle Hidden -PassThru
+          if (!$process.WaitForExit(120000) -or $process.ExitCode -ne 0) { throw "EXE self-test failed" }
 
       - name: Package build
         shell: pwsh
@@ -106,10 +129,31 @@ jobs:
           name: CodexSeesionManager-windows-x64
           path: ${{ env.ZIP_PATH }}
 
+  publish:
+    needs: [build, macos]
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Verify all five assets
+        working-directory: packages
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          for suffix in windows-x64.zip macos-{arm64,x64}.{zip,dmg}; do
+            test -s "CodexSeesionManager-$TAG-$suffix"
+          done
+          sha256sum *.zip *.dmg > SHA256SUMS.txt
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.vars.outputs.tag_name }}
-          name: ${{ steps.vars.outputs.release_name }}
-          prerelease: ${{ inputs.prerelease }}
-          files: ${{ env.ZIP_PATH }}
+          tag_name: ${{ needs.build.outputs.tag }}
+          name: ${{ needs.build.outputs.title }}
+          prerelease: ${{ inputs.prerelease || false }}
+          fail_on_unmatched_files: true
+          files: packages/*

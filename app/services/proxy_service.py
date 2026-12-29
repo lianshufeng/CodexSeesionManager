@@ -72,6 +72,8 @@ class ProxyService:
             return False, f"找不到文件 {exe_path}"
         if not exe_path.is_file():
             return False, f"不是可执行文件 {exe_path}"
+        if sys.platform == "darwin":
+            return (True, "") if os.access(exe_path, os.X_OK) else (False, "文件没有执行权限")
         ok, message = self._grant_launch_permissions(exe_path)
         if not ok:
             return False, message
@@ -329,10 +331,14 @@ class ProxyService:
                 pass
 
     def _stop_matching_processes(self) -> None:
+        if os.environ.get("CODEX_SESSION_DATA_DIR") or sys.platform == "darwin":
+            return
         for proc in psutil.process_iter(["pid", "name", "cmdline"]):
             try:
                 cmdline = " ".join(proc.info.get("cmdline") or [])
             except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            if f"confdir={self.certificate_dir()}" not in (proc.info.get("cmdline") or []):
                 continue
             if "mitmdump" not in cmdline and "mitmproxy.tools.main" not in cmdline:
                 continue

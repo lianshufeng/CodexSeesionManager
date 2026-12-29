@@ -11,6 +11,20 @@ from app.services.app_config_service import AppConfig, AppConfigService
 
 
 class PlatformTests(unittest.TestCase):
+    def test_exact_archive(self):
+        from app.services.platform_update import select_asset
+        assets = [{"name": f"CodexSeesionManager-1.2.3-{target}.zip",
+                   "browser_download_url": "https://example.invalid/test",
+                   "digest": "sha256:" + "a" * 64}
+                  for target in ("windows-x64", "macos-arm64", "macos-x64")]
+        payload = {"tag_name": "1.2.3", "assets": assets}
+        for index, (system, cpu) in enumerate([("win32", "AMD64"), ("darwin", "arm64"),
+                                               ("darwin", "x86_64"), ("darwin", "unknown")]):
+            with patch.object(sys, "platform", system), patch("platform.machine", return_value=cpu):
+                self.assertIs(select_asset(payload), assets[index] if index < 3 else None)
+                self.assertIsNone(select_asset(dict(payload, tag_name="2.0.0")))
+                self.assertIsNone(select_asset(dict(payload, assets=[dict(a, digest=None) for a in assets])))
+
     def test_layout(self):
         with patch.dict(os.environ, CODEX_SESSION_DATA_DIR=""):
             with patch.object(sys, "platform", "win32"):
