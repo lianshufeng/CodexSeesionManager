@@ -11,6 +11,39 @@ from app.services.app_config_service import AppConfig, AppConfigService
 
 
 class PlatformTests(unittest.TestCase):
+    def test_bad_download_cannot_start_update(self):
+        import io
+        from unittest.mock import Mock
+        from app.ui.proxy_window import ProxyWindow
+        with tempfile.TemporaryDirectory() as temp:
+            window = ProxyWindow.__new__(ProxyWindow)
+            response = io.BytesIO(b"damaged")
+            response.headers = {}
+            window._updates_dir = lambda: Path(temp)
+            window._open_update_url = Mock(return_value=response)
+            window._post_ui = lambda fn: fn()
+            window._update_digest = "sha256:" + "0" * 64
+            window._finish_download_update = Mock()
+            window._download_update_worker("test.zip", "https://example.invalid/test")
+            self.assertIn("校验失败", window._finish_download_update.call_args.args[1])
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    def test_mac_update_failure_preserves_previous_app(self):
+        import subprocess
+        from app.services.platform_update import start_mac_update
+        with tempfile.TemporaryDirectory() as temp:
+            current = Path(temp) / "测试.app/Contents/MacOS/CodexSeesionManager"
+            current.parent.mkdir(parents=True)
+            current.write_text("原始版本", encoding="utf8")
+            with patch.object(sys, "platform", "darwin"), patch.object(sys, "executable", str(current)), \
+                    patch.object(sys, "frozen", True, create=True), patch("subprocess.Popen") as launch, \
+                    patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "ditto")):
+                with self.assertRaises(RuntimeError):
+                    start_mac_update(Path(temp) / "test.zip")
+                launch.assert_not_called()
+            self.assertEqual(current.read_text("utf8"), "原始版本")
+            self.assertFalse(list(Path(temp).glob(".csm-update-*")))
+
     def test_owned_connection_only(self):
         import asyncio
         from unittest.mock import Mock

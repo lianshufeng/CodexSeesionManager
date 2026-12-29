@@ -2685,12 +2685,10 @@ class ProxyWindow:
             if "sha256:" + digest.hexdigest() != self._update_digest:
                 temp_path.unlink(missing_ok=True)
                 raise OSError("安装包校验失败，已取消更新")
+            temp_path.replace(download_path)
             if sys.platform == "darwin":
                 self._post_ui(lambda: self._update_status_var.set("正在验证新版本…"))
-                temp_path.replace(download_path)
                 start_mac_update(download_path)
-            else:
-                temp_path.replace(download_path)
         except (HTTPError, URLError, TimeoutError, OSError, RuntimeError) as exc:
             error = str(exc)
 
@@ -2718,6 +2716,11 @@ class ProxyWindow:
         script_path: Path | None = None
         try:
             source_dir = self._extract_update_package(download_path)
+            if not (source_dir / "codex_session.exe").is_file():
+                raise RuntimeError("更新包缺少 Windows 主程序")
+            for protected in ("auth", "config.json", ".mitmproxy", "data", "logs", _UPDATES_DIR_NAME):
+                if (source_dir / protected).exists():
+                    raise RuntimeError("更新包包含用户数据目录或配置，已取消安装")
             script_path = self._write_update_script(source_dir)
         except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
             error = str(exc)
