@@ -5533,7 +5533,12 @@ del "%~f0" >nul 2>nul
             pystray.MenuItem("退出", self._on_tray_exit),
         )
         self._tray_icon = RecoverableTrayIcon(_TRAY_ICON_TIP, self._load_tray_icon(), self._build_tray_icon_tip(), menu)
-        self._tray_icon.run_detached()
+        if sys.platform == "darwin":
+            # AppKit 的状态栏操作必须留在 Tk 主线程。
+            self._tray_icon.run_detached(setup=lambda icon: None)
+            self._tray_icon.visible = True
+        else:
+            self._tray_icon.run_detached()
         self._tray_icon_visible = True
 
     def _remove_tray_icon(self) -> None:

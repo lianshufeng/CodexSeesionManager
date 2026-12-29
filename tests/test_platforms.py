@@ -11,6 +11,20 @@ from app.services.app_config_service import AppConfig, AppConfigService
 
 
 class PlatformTests(unittest.TestCase):
+    def test_failed_proxy_startup_captures_output(self):
+        from collections import deque
+        from app.services.proxy_service import ProxyService, ProxyConfig
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, CODEX_SESSION_DATA_DIR=temp):
+            proxy = ProxyService(ProxyConfig(host="127.0.0.1", port=0, use_upstream_proxy=False))
+            proxy._resolve_mitmdump_command = lambda: [
+                sys.executable, "-c", "import sys;print('模拟加载失败',file=sys.stderr);sys.exit(7)"]
+            tail = deque(maxlen=16)
+            ok, error = proxy.run(startup_log=tail)
+            self.assertFalse(ok)
+            self.assertIn("7", error)
+            self.assertIn("模拟加载失败", "".join(tail))
+            self.assertIsNone(proxy.process)
+
     def test_bad_download_cannot_start_update(self):
         import io
         from unittest.mock import Mock
@@ -97,6 +111,12 @@ class PlatformTests(unittest.TestCase):
                     root.update_idletasks()
                     self.assertTrue(window.auth_tree.winfo_exists())
                     self.assertIsNone(window.service.process)
+                    if sys.platform == "darwin":
+                        try:
+                            window._add_tray_icon()
+                            self.assertTrue(window._tray_icon.ensure_registered())
+                        finally:
+                            window._remove_tray_icon()
             finally:
                 root.destroy()
 

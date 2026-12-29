@@ -1,5 +1,6 @@
 """只在临时目录与回环地址运行打包自检。"""
 import asyncio
+from collections import deque
 import os
 from pathlib import Path
 import secrets
@@ -81,15 +82,11 @@ def run():
             raise RuntimeError("代理资源缺失")
         subprocess.run([*command, "--version"], check=True, timeout=30)
         try:
-            ok, error = proxy.run()
+            recent = deque(maxlen=16)
+            ok, error = proxy.run(startup_log=recent)
             if not ok or not proxy.certificate_files()["cer"].is_file():
-                detail = ""
-                if proxy.process is not None and proxy.process.poll() is not None and proxy.process.stdout is not None:
-                    try:
-                        detail = "".join(proxy.process.stdout.readlines())[-2000:]
-                    except OSError:
-                        pass
-                raise RuntimeError(error or "临时证书未生成" + (f"\n{detail}" if detail else ""))
+                detail = "".join(recent)[-2000:]
+                raise RuntimeError((error or "临时证书未生成") + (f"\n{detail}" if detail else ""))
             with socket.create_connection(("127.0.0.1", proxy.config.port), timeout=3):
                 pass
         finally:

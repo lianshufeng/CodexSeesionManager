@@ -229,12 +229,15 @@ class ProxyService:
                 return False
             return True
 
-    def _pump_process_output(self, process: subprocess.Popen[str]) -> None:
+    def _pump_process_output(self, process: subprocess.Popen[str], startup_log=None) -> None:
         if process.stdout is None:
             return
         for line in process.stdout:
+            if startup_log is not None:
+                startup_log.append(line[-2000:])
             print(line, end="", flush=True)
-    def run(self) -> tuple[bool, str]:
+
+    def run(self, *, startup_log=None) -> tuple[bool, str]:
         self._log(f"准备启动代理: {self.config.host}:{self.config.port}")
         if not self._is_listen_port_available():
             message = f"监听端口 {self.config.port} 已被占用，请先关闭占用该端口的程序后重试"
@@ -276,11 +279,14 @@ class ProxyService:
             env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        Thread(target=self._pump_process_output, args=(self.process,), daemon=True).start()
+        pump = Thread(target=self._pump_process_output, args=(self.process, startup_log), daemon=True)
+        pump.start()
         deadline = time.time() + 5.0
         while time.time() < deadline:
             if self.process.poll() is not None:
                 return_code = self.process.returncode
+                if startup_log is not None:
+                    pump.join(timeout=1)
                 self.process = None
                 message = f"代理启动失败，退出码 {return_code}"
                 self._log(f"代理提前退出: {message}")

@@ -25,4 +25,14 @@ arch=$(uname -m)
 if [[ "$arch" = x86_64 ]]; then arch=x64; fi
 name="CodexSeesionManager-$version-macos-$arch"
 ditto -c -k --keepParent "$app" "build/$name.zip"
+python - "build/$name.zip" <<'PY'
+from pathlib import Path
+import sys
+import tempfile
+from app.services.platform_update import verify_mac_archive
+
+with tempfile.TemporaryDirectory(prefix="更新 验收-") as stage:
+    verify_mac_archive(Path(sys.argv[1]), Path(stage))
+PY
 hdiutil create -ov -format UDZO -volname CodexSeesionManager -srcfolder "$app" "build/$name.dmg"
+hdiutil verify "build/$name.dmg"

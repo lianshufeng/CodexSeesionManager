@@ -21,6 +21,18 @@ def select_asset(payload):
                  and a.get("browser_download_url") and re.fullmatch("sha256:[a-f0-9]{64}", str(a.get("digest")))), None)
 
 
+def verify_mac_archive(archive: Path, stage: Path) -> Path:
+    subprocess.run(["/usr/bin/ditto", "-x", "-k", str(archive), str(stage)], check=True)
+    new = stage / "CodexSeesionManager.app"
+    binary = new / "Contents/MacOS/CodexSeesionManager"
+    if new.is_symlink() or not binary.resolve().is_relative_to(new.resolve()) or not os.access(binary, os.X_OK):
+        raise RuntimeError("更新包中缺少应用程序")
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(new)], check=True)
+    subprocess.run(["/usr/bin/lipo", str(binary), "-verify_arch", platform.machine()], check=True)
+    subprocess.run([str(binary), "--self-test"], timeout=90, check=True)
+    return new
+
+
 def start_mac_update(archive: Path):
     executable = Path(sys.executable).resolve()
     app = executable.parent.parent.parent
@@ -28,16 +40,9 @@ def start_mac_update(archive: Path):
             or executable != app / "Contents/MacOS/CodexSeesionManager" or not os.access(app.parent, os.W_OK)):
         raise RuntimeError("请将应用安装到可写的应用程序目录后再更新。")
     stage = Path(tempfile.mkdtemp(prefix=".csm-update-", dir=app.parent))
-    new = stage / "CodexSeesionManager.app"
     launched = False
     try:
-        subprocess.run(["/usr/bin/ditto", "-x", "-k", str(archive), str(stage)], check=True)
-        binary = new / "Contents/MacOS/CodexSeesionManager"
-        if new.is_symlink() or not binary.resolve().is_relative_to(new) or not os.access(binary, os.X_OK):
-            raise RuntimeError("更新包中缺少应用程序")
-        subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(new)], check=True)
-        subprocess.run(["/usr/bin/lipo", "-verify_arch", platform.machine(), str(binary)], check=True)
-        subprocess.run([str(binary), "--self-test"], timeout=90, check=True)
+        new = verify_mac_archive(archive, stage)
         subprocess.Popen(["/bin/sh", "-c", """
             n=0
             while [ "$n" -lt 120 ]; do
