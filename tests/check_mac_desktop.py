@@ -148,6 +148,9 @@ if __name__ == "__main__":
         print("::notice::Checking automatic desktop discovery without changing the desktop CLI")
         if not asyncio.run(inspect(app, cli=cli))[0]:
             print("::notice::Testing desktop stdio adapter with private Unix socket")
+            if manager := os.environ.get("CSM_TEST_MANAGER"):
+                sys.executable = manager
+                sys.frozen = True
             try:
                 verified, _ = asyncio.run(inspect(app, cli=cli, adapted=True))
             except Exception as exc:

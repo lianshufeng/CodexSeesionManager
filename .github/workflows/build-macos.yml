@@ -15,7 +15,7 @@ jobs:
   build:
     name: Build macOS (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -28,6 +28,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -106,3 +108,20 @@ jobs:
           path: |
             build/*.dmg
             build/*.zip
+
+      - name: Check actual desktop with an empty temporary profile
+        if: matrix.arch == 'arm64'
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d /tmp/csm-desktop.XXXXXXXX)
+          test -x "$CSM_TEST_CODEX"
+          curl -fsSL --retry 3 https://persistent.oaistatic.com/codex-app-prod/Codex.dmg -o "$scratch/desktop.dmg" || { echo "::error::Desktop download failed"; exit 1; }
+          hdiutil attach "$scratch/desktop.dmg" -readonly -nobrowse -mountpoint "$scratch/disk"
+          trap 'hdiutil detach "$scratch/disk"' EXIT
+          app=$(find "$scratch/disk" -maxdepth 1 -type d -name '*.app' -print -quit)
+          codesign --verify --deep --strict -R='anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"' "$app" || { echo "::error::Official signature check failed"; exit 1; }
+          ditto "$app" "$scratch/$(basename "$app")"
+          export CSM_TEST_MANAGER="$PWD/build/CodexSeesionManager.app/Contents/MacOS/CodexSeesionManager"
+          test -x "$CSM_TEST_MANAGER"
+          PYTHONPATH=. python tests/check_mac_desktop.py "$scratch/$(basename "$app")"
