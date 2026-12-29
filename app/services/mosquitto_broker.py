@@ -58,7 +58,8 @@ class MosquittoBroker:
         if executable is None:
             raise RuntimeError('找不到 Mosquitto，请安装 Eclipse Mosquitto 或将其放入程序目录下的 mosquitto 文件夹')
         with socket.socket() as listener:
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            if sys.platform == "win32":
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             try:
                 listener.bind((self.host, self.port))
             except OSError as exc:
@@ -68,7 +69,7 @@ class MosquittoBroker:
             self.process = subprocess.Popen(
                 [str(executable.resolve()), '-c', 'mosquitto.conf'], cwd=self.directory,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
-                creationflags=subprocess.CREATE_NO_WINDOW,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         try:
             for _ in range(100):

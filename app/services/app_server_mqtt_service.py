@@ -1056,7 +1056,7 @@ class AppServerMqttService:
 
     def _file_as_target(self, files, payload):
         if sys.platform != "win32":
-            return files.handle(payload)
+            raise RuntimeError("当前平台不支持目标进程身份验证，已拒绝文件操作")
         import win32api
         import win32con
         import win32security

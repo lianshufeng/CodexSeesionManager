@@ -12,3 +12,4 @@ pyotp>=2.9,<3
 amqtt==0.12.1
 frida==17.26.1
 pywin32>=311; sys_platform == "win32"
+keyring>=25,<26; sys_platform == "darwin"

@@ -25,6 +25,7 @@ def run():
         env = {k: v for k, v in os.environ.items() if k.upper() in {
             "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL",
             "TCL_LIBRARY", "TK_LIBRARY", "CONDA_PREFIX", "SYSTEMDRIVE",
+            "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
         }}
         env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
                    TMP=temp, TEMP=temp, TMPDIR=temp, CODEX_HOME=str(home / ".codex"),

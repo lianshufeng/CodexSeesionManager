@@ -111,7 +111,7 @@ class ProxyService:
         if not cert_path.exists():
             return False, "未找到 mitmproxy 证书，先启动一次代理生成证书。"
         if sys.platform == "darwin":
-            command = ["security", "add-trusted-cert", "-d", "-r", "trustRoot",
+            command = ["/usr/bin/security", "add-trusted-cert", "-r", "trustRoot", "-p", "ssl",
                        "-k", str(Path.home() / "Library/Keychains/login.keychain-db"), str(cert_path)]
         else:
             command = ["certutil", "-user", "-addstore", "Root", str(cert_path)]
@@ -151,7 +151,10 @@ class ProxyService:
                 ["security", "find-certificate", "-a", "-Z", str(Path.home() / "Library/Keychains/login.keychain-db")],
                 capture_output=True,
             )
-            return result.returncode == 0 and thumbprint.encode("ascii") in result.stdout.upper()
+            return (result.returncode == 0 and thumbprint.encode("ascii") in result.stdout.upper()
+                    and subprocess.run(["/usr/bin/security", "verify-cert", "-c",
+                                        str(self.certificate_files()["cer"]), "-p", "ssl"],
+                                       capture_output=True).returncode == 0)
         thumbprint = thumbprint.replace("'", "''")
         result = subprocess.run(
             [
@@ -191,6 +194,8 @@ class ProxyService:
         raise RuntimeError("未找到 mitmdump，请先安装 mitmproxy")
 
     def _proxy_logger_script(self) -> Path:
+        if sys.platform == "darwin" and getattr(sys, "frozen", False):
+            return self._app_root().parent / "Resources/proxy_logger_addon.py"
         candidate = Path(sys.argv[0]).resolve().with_name("proxy_logger_addon.py")
         if candidate.exists():
             return candidate

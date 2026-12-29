@@ -82,8 +82,13 @@ def _install_exception_hooks(root) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--remote-port", type=int, help="Codex 调试端口，默认 9222；0 关闭调试连接")
     args = parser.parse_known_args()[0]
+    if args.self_test:
+        from app.services.self_test import run
+        run()
+        return
     from app.utils.path_utils import data_root
     from app.utils.single_instance import SingleInstance
 

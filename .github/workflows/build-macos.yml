@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
 jobs:
   build:
     name: Build macOS (${{ matrix.arch }})
@@ -31,7 +35,9 @@ jobs:
           python-version: "3.13"
 
       - name: Install Mosquitto
-        run: brew install mosquitto
+        run: |
+          brew install mosquitto
+          echo "$(brew --prefix mosquitto)/sbin" >> "$GITHUB_PATH"
 
       - name: Install dependencies
         run: |
@@ -41,18 +47,18 @@ jobs:
       - name: Compile and unit test
         run: |
           python -m compileall -q app main.py mitmdump_entry.py
-          python -m unittest tests.test_platforms -q
+          python tests/run_isolated.py -p test_platforms.py
+          python tests/run_isolated.py -p test_quota_recovery.py
 
       - name: Build application
         run: |
-          python setup.py build
-          python setup.py bdist_mac
+          bash build.sh
 
       - name: Upload application
         uses: actions/upload-artifact@v4
         with:
           name: CodexSeesionManager-macos-${{ matrix.arch }}
+          if-no-files-found: error
           path: |
-            build/**/*.app
-            dist/*.dmg
-            dist/*.zip
+            build/*.dmg
+            build/*.zip

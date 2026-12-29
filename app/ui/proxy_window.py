@@ -632,6 +632,9 @@ class ProxyWindow:
         self.auth_tree.column("resetCreditExpiry", width=125, anchor="center", stretch=False)
         self.auth_tree.bind("<Double-1>", self._on_auth_tree_double_click)
         self.auth_tree.bind("<Button-3>", self._on_auth_tree_right_click)
+        if sys.platform == "darwin":
+            self.auth_tree.bind("<Button-2>", self._on_auth_tree_right_click)
+            self.auth_tree.bind("<Control-Button-1>", self._on_auth_tree_right_click)
         self.auth_tree.bind("<Delete>", self._on_auth_tree_delete_key)
         self.auth_tree.bind("<KP_Delete>", self._on_auth_tree_delete_key)
         self.auth_tree.bind("<Motion>", self._on_auth_tree_motion)
@@ -1672,7 +1675,7 @@ class ProxyWindow:
                     if preview_path.exists():
                         preview_path = preview_dir / f"{Path(key).stem}_{int(time.time())}{suffix}"
                     service.download_file_to(key, preview_path)
-                    subprocess.Popen(["notepad.exe", str(preview_path)])
+                    subprocess.Popen(["open" if sys.platform == "darwin" else "notepad.exe", str(preview_path)])
                 except Exception as exc:
                     error = str(exc)
                 self._post_ui(lambda: finish_preview(error))
@@ -1964,7 +1967,7 @@ class ProxyWindow:
             if preview_path.exists():
                 preview_path = preview_dir / f"{Path(key).stem}_{int(time.time())}{suffix}"
             service.download_file_to(key, preview_path)
-            subprocess.Popen(["notepad.exe", str(preview_path)])
+            subprocess.Popen(["open" if sys.platform == "darwin" else "notepad.exe", str(preview_path)])
         except Exception as exc:
             error = str(exc)
         self._post_ui(lambda: self._finish_cloud_file_preview(error))
@@ -2803,6 +2806,9 @@ del "%~f0" >nul 2>nul
     def _open_file_location(self, path: Path) -> None:
         if sys.platform == "win32":
             subprocess.Popen(["explorer", "/select,", str(path)])
+            return
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(path)])
             return
         webbrowser.open(path.parent.as_uri())
 
@@ -5319,7 +5325,7 @@ del "%~f0" >nul 2>nul
                 messagebox.showwarning("需要重新启动", "请先完全退出 Codex，再从管理器启动，以启用默认调试连接。")
                 return False
             args.extend(self.codex_retry_service.launch_arguments)
-        if exe.name.lower() == "chatgpt.exe" or timezone_active:
+        if exe.name.lower() == "chatgpt.exe" or timezone_active or (sys.platform == "darwin" and exe.name == "Codex"):
             if bypass_proxy:
                 args.append("--no-proxy-server")
             else:
@@ -5370,7 +5376,8 @@ del "%~f0" >nul 2>nul
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         self.codex_retry_service.start()
-        self._app_server_mqtt.start_after_launch(exe, process.pid, launched_at)
+        if sys.platform == "win32":
+            self._app_server_mqtt.start_after_launch(exe, process.pid, launched_at)
         return True
 
     def _is_cli_codex_executable(self, path: Path) -> bool:
@@ -5536,7 +5543,7 @@ del "%~f0" >nul 2>nul
             base_dir = Path(sys.executable).resolve().parent
         else:
             base_dir = Path(__file__).resolve().parents[2]
-        return base_dir / "icon" / "tray_icon.ico"
+        return base_dir / "icon" / ("tray_icon.png" if sys.platform == "darwin" else "tray_icon.ico")
 
     def _on_close(self) -> None:
         for child in self.root.winfo_children():

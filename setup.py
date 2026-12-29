@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 
 from cx_Freeze import setup, Executable
+from app.version import APP_VERSION
 
 project_root = Path(__file__).resolve().parent
 site_packages_dir = (Path(sys.prefix) / "Lib" / "site-packages" if sys.platform == "win32" else
@@ -32,8 +33,8 @@ include_files = [
 ]
 if sys.platform == "win32":
     include_files.extend([("icon/icon.ico", "icon/icon.ico"), ("icon/tray_icon.ico", "icon/tray_icon.ico")])
-elif (project_root / "icon/icon.icns").exists():
-    include_files.append(("icon/icon.icns", "icon/icon.icns"))
+else:
+    include_files.append(("icon/tray_icon.png", "icon/tray_icon.png"))
 if mosquitto_exe is not None:
     mosquitto_name = "mosquitto.exe" if sys.platform == "win32" else "mosquitto"
     include_files.append((str(mosquitto_exe), f"mosquitto/{mosquitto_name}"))
@@ -53,13 +54,17 @@ if sys.platform == "win32" and mitmproxy_windows_dir.exists():
 
 setup(
     name="codex_session",
-    version="1.0",
+    version=APP_VERSION,
     description="Codex Session Manager",
     executables=[
-        Executable("mitmdump_entry.py", target_name="mitmdump.exe" if sys.platform == "win32" else "mitmdump", base="console"),
         Executable("main.py", target_name="codex_session.exe" if sys.platform == "win32" else "CodexSeesionManager", base="gui", icon="icon/icon.ico" if sys.platform == "win32" else None),
+        Executable("mitmdump_entry.py", target_name="mitmdump.exe" if sys.platform == "win32" else "mitmdump", base="console"),
     ],
     options={
+        **({"bdist_mac": {"bundle_name": "CodexSeesionManager", "iconfile": "build/icon.icns",
+                          "plist_items": [("CFBundleIdentifier", "io.github.lianshufeng.CodexSeesionManager"),
+                                          ("CFBundleShortVersionString", APP_VERSION)]}}
+           if sys.platform == "darwin" else {}),
         "build_exe": {
             "build_exe": os.environ.get("BUILD_EXE_DIR", str(project_root / "build" / ("exe.win-amd64-3.13" if sys.platform == "win32" else "exe.macosx"))),
             "include_files": include_files,

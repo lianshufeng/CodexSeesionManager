@@ -19,6 +19,8 @@ class TimezoneProxyService(ProxyService):
         self.config.port = self.find_available_port(upstream_port + 1)
 
     def _proxy_logger_script(self) -> Path:
+        if sys.platform == "darwin" and getattr(sys, "frozen", False):
+            return self._app_root().parent / "Resources/timezone_proxy_addon.py"
         candidate = Path(sys.argv[0]).resolve().with_name("timezone_proxy_addon.py")
         return candidate if candidate.exists() else Path(__file__).with_name("timezone_proxy_addon.py")
 
