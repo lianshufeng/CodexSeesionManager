@@ -62,6 +62,9 @@ jobs:
 
       - name: Compile and unit test
         run: |
+          npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/csm-cli" @openai/codex@0.180.0 || { echo "::error::Codex CLI installation failed"; exit 1; }
+          export CSM_TEST_CODEX="$(find "$RUNNER_TEMP/csm-cli" -type f -name codex -print -quit)"
+          test -x "$CSM_TEST_CODEX" || { echo "::error::Missing native Codex CLI"; exit 1; }
           python -m compileall -q app main.py mitmdump_entry.py
           python -c 'from app.services.response_token_speed_service import prepare_tokenizer_cache; from pathlib import Path; prepare_tokenizer_cache(Path("app/services/tokenizer_cache"))'
           python -m playwright install chromium --only-shell
