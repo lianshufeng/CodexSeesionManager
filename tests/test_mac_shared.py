@@ -77,7 +77,9 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
     def test_source_adapter_checks_real_interpreter_and_entry(self):
         desktop, child = Mock(), Mock()
         desktop.net_connections.return_value = []
-        desktop.children.return_value = [child]
+        helper = Mock()
+        helper.cmdline.side_effect = psutil.AccessDenied(42)
+        desktop.children.side_effect = lambda recursive=False: [helper, child] if recursive else [helper]
         child.uids.return_value.effective = 123
         child.exe.return_value = psutil.Process().exe()
         main = Path(__file__).resolve().parents[1] / "main.py"
@@ -398,12 +400,15 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
         desktop.children.return_value = [proxy, unrelated]
         for child in (proxy, unrelated):
             child.exe.return_value = "/test/codex"
+            child.ppid.return_value = desktop.pid
             child.uids.return_value.effective = 123
         proxy.cmdline.return_value = ["codex", "app-server", "proxy"]
         proxy.net_connections.return_value = [Mock(type=socket.SOCK_STREAM, raddr="/tmp/verified")]
         unrelated.cmdline.return_value = ["codex", "app-server"]
         with patch.object(os, "getuid", return_value=123, create=True):
             self.assertEqual(shared.desktop_paths(desktop), {str(Path("/tmp/verified").resolve())})
+            proxy.ppid.return_value = 999
+            self.assertFalse(shared.desktop_paths(desktop))
         unrelated.net_connections.assert_not_called()
 
     async def test_rpc_interleaving(self):

@@ -33,7 +33,8 @@ def connections(process, side):
 def desktop_paths(desktop, server=None):
     paths = connections(desktop, "raddr")
     adapted = set()
-    for child in desktop.children():
+    # 桌面端可能通过辅助进程启动适配器。普通 CLI 代理仍须由桌面端直接启动。
+    for child in desktop.children(recursive=True):
         try:
             args = child.cmdline()
             if "--mac-shared-stdio" in args and child.uids().effective == os.getuid():
@@ -66,7 +67,8 @@ def desktop_paths(desktop, server=None):
                         if published.is_socket():
                             adapted.add(str(published))
                 continue
-            if (Path(child.exe()).name.lower() == "codex" and child.uids().effective == os.getuid()
+            if (child.ppid() == desktop.pid and Path(child.exe()).name.lower() == "codex"
+                    and child.uids().effective == os.getuid()
                     and any(args[i:i + 2] == ["app-server", "proxy"] for i in range(1, len(args)))):
                 paths.update(connections(child, "raddr"))
         except (psutil.Error, OSError):

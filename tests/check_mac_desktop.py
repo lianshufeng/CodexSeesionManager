@@ -56,16 +56,23 @@ async def inspect(app, *, cli=None, adapted=False):
                 if child.returncode is not None:
                     modes.add("desktop-exited")
                     break
+                adapters = set()
                 if adapted:
                     for marker in Path(temp).glob("launcher-pid-*-*"):
                         _, _, adapter_pid, parent_pid = marker.name.split("-")
                         modes.add("direct-parent" if int(parent_pid) == child.pid else "indirect-parent")
                         if psutil.pid_exists(int(adapter_pid)):
                             modes.add("adapter-alive")
-                for proc in desktop.children():
+                            try:
+                                parents = psutil.Process(int(adapter_pid)).parents()
+                                modes.add("desktop-ancestor" if desktop in parents else "outside-desktop-tree")
+                            except psutil.Error as exc:
+                                modes.add(type(exc).__name__)
+                for proc in desktop.children(recursive=True):
                     try:
                         args = proc.cmdline()
                         if "--mac-shared-stdio" in args:
+                            adapters.add(proc.pid)
                             modes.add("stdio-adapter")
                             if Path(proc.exe()).resolve() == Path(sys.executable).resolve():
                                 modes.add("adapter-executable")
@@ -116,9 +123,7 @@ async def inspect(app, *, cli=None, adapted=False):
                 for pid, _, owner, _ in discover():
                     if owner != child.pid or (cli is not None and not adapted and pid != server.pid):
                         continue
-                    if adapted and psutil.Process(pid).ppid() not in {
-                        p.pid for p in desktop.children() if "--mac-shared-stdio" in p.cmdline()
-                    }:
+                    if adapted and psutil.Process(pid).ppid() not in adapters:
                         continue
                     ws, _ = await open_shared(desktop, psutil.Process(pid))
                     rpc = SharedRPC(ws)
