@@ -52,15 +52,25 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(sys, "executable", "/different/python-launcher"):
             path = Path(tmp).resolve() / "server.sock"
             bound = set()
+            server = Mock()
+            server.ppid.return_value = child.pid
+            server.cmdline.return_value = ["codex", "app-server", "--listen", "unix:///" + path.as_posix().lstrip("/")]
+            original = {str(path.with_suffix(".tmp"))}
             def paths(process, side):
+                if process is server:
+                    return original.copy()
                 if process is not child:
                     return set()
-                return {str(path)} if side == "raddr" else bound
+                return original.copy() if side == "raddr" else bound
             self.enterContext(patch.object(shared, "connections", side_effect=paths))
             child.cmdline.return_value = ["python", str(main), "--mac-shared-stdio"]
             self.assertFalse(shared.desktop_paths(desktop))
             bound.add(str(path.with_suffix(".ready")))
             self.assertEqual(shared.desktop_paths(desktop), {str(path)})
+            if os.name != "nt":
+                self.assertEqual(shared.desktop_paths(desktop, server), {str(path)})
+            server.ppid.return_value = 999
+            self.assertFalse(shared.desktop_paths(desktop, server))
             child.cmdline.return_value[1] = str(main.with_name("other.py"))
             self.assertFalse(shared.desktop_paths(desktop))
 
@@ -131,7 +141,7 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                 self.enterContext(patch.object(sys, "frozen", True, create=True))
             wrapper = launcher(Path(tmp), Path(os.environ["CSM_TEST_CODEX"]))
             child = await asyncio.create_subprocess_exec(
-                wrapper, "app-server", cwd=tmp, env=dict(os.environ, HOME=tmp, CODEX_HOME=tmp),
+                wrapper, "app-server", cwd=tmp, env=dict(os.environ, HOME=tmp, CODEX_HOME=tmp, GIT_ALLOW_PROTOCOL="file"),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
             stage = "桌面握手"
             try:
@@ -146,12 +156,11 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                     adapter = psutil.Process(child.pid)
                     server, = adapter.children()
                     stage = "套接字匹配"
-                    while not shared.desktop_paths(desktop) & shared.connections(server, "laddr"):
+                    while not shared.desktop_paths(desktop, server):
                         if child.returncode is not None:
                             self.fail("适配器在桌面握手后提前退出")
                         paths = shared.connections(adapter, "raddr") & shared.connections(server, "laddr")
-                        ready = any(str(Path(p).with_suffix(".ready")) in shared.connections(adapter, "laddr")
-                                    for p in paths)
+                        ready = any(Path(p).name == "server.ready" for p in shared.connections(adapter, "laddr"))
                         named = any(Path(p).name == "server.sock" for p in paths)
                         stage = (f"套接字匹配 common={len(paths)} named={named} ready={ready} "
                                  f"bound={len(shared.connections(adapter, 'laddr'))} flag={'--mac-shared-stdio' in adapter.cmdline()}")
@@ -359,7 +368,7 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                 encoding="utf8")
             child = await asyncio.create_subprocess_exec(
                 os.environ["CSM_TEST_CODEX"], "app-server", "--listen", f"unix://{path}",
-                cwd=tmp, env=dict(os.environ, CODEX_HOME=tmp, HOME=tmp),
+                cwd=tmp, env=dict(os.environ, CODEX_HOME=tmp, HOME=tmp, GIT_ALLOW_PROTOCOL="file"),
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL)
             try:
                 for _ in range(200):

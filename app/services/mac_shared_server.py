@@ -30,8 +30,9 @@ def connections(process, side):
     return paths
 
 
-def desktop_paths(desktop):
+def desktop_paths(desktop, server=None):
     paths = connections(desktop, "raddr")
+    adapted = set()
     for child in desktop.children():
         try:
             args = child.cmdline()
@@ -46,17 +47,31 @@ def desktop_paths(desktop):
                         continue
                 if Path(child.exe()).resolve() != Path(expected).resolve():
                     continue
-                bound = connections(child, "laddr")
-                for path in connections(child, "raddr"):
-                    if Path(path).name == "server.sock" and str(Path(path).with_suffix(".ready")) in bound:
-                        paths.add(path)
+                # 服务可以先绑定临时名称再原子改名，内核仍报告绑定时的路径。
+                # 用双方连接确认同一通道，再从握手标记和启动参数核对可连接地址。
+                peers = connections(child, "raddr")
+                if server is not None:
+                    if server.ppid() != child.pid or len(peers & connections(server, "laddr")) != 1:
+                        continue
+                for proof in connections(child, "laddr"):
+                    if not peers or Path(proof).name != "server.ready":
+                        continue
+                    path = Path(proof).with_suffix(".sock")
+                    if server is not None:
+                        args = server.cmdline()
+                        if not any(arg == "--listen" and addr.startswith("unix:///")
+                                   and Path(addr[7:]).resolve() == path for arg, addr in zip(args, args[1:])):
+                            continue
+                    adapted.add(str(path))
                 continue
             if (Path(child.exe()).name.lower() == "codex" and child.uids().effective == os.getuid()
                     and any(args[i:i + 2] == ["app-server", "proxy"] for i in range(1, len(args)))):
                 paths.update(connections(child, "raddr"))
         except (psutil.Error, OSError):
             continue
-    return paths
+    if server is not None:
+        paths.intersection_update(connections(server, "laddr"))
+    return paths | adapted
 
 
 def shared_path(desktop, server):
@@ -65,7 +80,7 @@ def shared_path(desktop, server):
     if (server.uids().effective != os.getuid() or Path(server.exe()).name.lower() != "codex"
             or "app-server" not in server.cmdline()[1:]):
         raise RuntimeError("目标不是当前用户的 Codex App Server")
-    paths = desktop_paths(desktop) & connections(server, "laddr")
+    paths = desktop_paths(desktop, server)
     if len(paths) != 1:
         raise RuntimeError("未确认桌面端与目标服务共享唯一的 Unix Socket，已停止连接")
     path = paths.pop()
