@@ -10,7 +10,6 @@ import tempfile
 import psutil
 
 from app.services.mac_shared_server import SharedRPC, desktop_paths, discover, open_shared
-from app.services.macos_launch import create_cli_proxy_wrapper
 
 
 async def inspect(app, *, cli=None):
@@ -35,8 +34,6 @@ async def inspect(app, *, cli=None):
                 await cleanup(server)
                 print("::error::Official Unix listener unavailable")
                 return False, None
-            wrapper = create_cli_proxy_wrapper(Path(temp), cli, control)
-            env["CODEX_CLI_PATH"] = str(wrapper)
         child = await asyncio.create_subprocess_exec(
             str(binary), f"--user-data-dir={temp}/profile", env=env, cwd=temp,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -115,6 +112,6 @@ if __name__ == "__main__":
         if cli is None:
             cli = Path(os.environ["CSM_TEST_CODEX"])
             print("::notice::Using pinned official CLI only for the isolated listener check")
-        print("::notice::Testing whether the desktop joins an existing official Unix listener")
+        print("::notice::Checking automatic desktop discovery without changing the desktop CLI")
         if not asyncio.run(inspect(app, cli=cli))[0]:
             sys.exit(1)

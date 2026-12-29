@@ -5,7 +5,6 @@ import plistlib
 import shlex
 import shutil
 import subprocess
-import textwrap
 
 
 def installations():
@@ -40,13 +39,3 @@ def launch_terminal(binary, env, keys):
     subprocess.run(["/usr/bin/osascript", "-e", "on run argv", "-e",
                     'tell application "Terminal" to do script (item 1 of argv)',
                     "-e", "end run", shlex.join(args)], check=True, timeout=15)
-
-
-def create_cli_proxy_wrapper(directory: Path, cli: Path, socket_path: Path) -> Path:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    wrapper = directory / "codex-shared-proxy"
-    wrapper.write_text(textwrap.dedent(f"""+        #!/bin/sh
-        exec {shlex.quote(str(cli))} app-server proxy --sock {shlex.quote(str(socket_path))}
-        """), encoding="utf8")
-    wrapper.chmod(0o700)
-    return wrapper

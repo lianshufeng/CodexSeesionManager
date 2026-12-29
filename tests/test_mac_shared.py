@@ -41,6 +41,45 @@ async def local_turn(rpc, tid):
 
 
 class SharedTests(unittest.IsolatedAsyncioTestCase):
+    async def assert_live_bridge(self, server, desktop, rpc, tid):
+        from amqtt.client import MQTTClient
+        from app.services import mac_status_bridge as bridge
+        from app.services.app_server_mqtt_service import AppServerMqttService, AppServerTarget, MqttSettings
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        service = AppServerMqttService()
+        service.target = AppServerTarget(server.pid, server.create_time(), desktop.pid, desktop.create_time())
+        settings = MqttSettings(port=port, password=secrets.token_hex(20), host="127.0.0.1")
+        client = MQTTClient(config={"auto_reconnect": False})
+        with patch.object(shared, "desktop_process", return_value=True):
+            task = asyncio.create_task(bridge.run(service, settings, service.target))
+            try:
+                async with asyncio.timeout(25):
+                    while "已订阅 1/1" not in service.status:
+                        if task.done():
+                            task.result()
+                        await asyncio.sleep(.1)
+                    await client.connect(f"mqtt://admin:{settings.password}@127.0.0.1:{port}")
+                    try:
+                        topic = f"codex/{server.pid}/observed/output"
+                        self.assertEqual(await client.subscribe([(topic, 1)]), [1])
+                        turn = await local_turn(rpc, tid)
+                        while True:
+                            event = json.loads((await client.deliver_message()).data)
+                            if event["method"] == "turn/completed":
+                                self.assertEqual(event["params"]["threadId"], tid)
+                                self.assertEqual(event["params"]["turn"]["id"], turn["id"])
+                                break
+                    finally:
+                        await client.disconnect()
+            finally:
+                service.stop()
+                await asyncio.wait_for(task, 6)
+        self.assertFalse(service.attached)
+        self.assertIn(tid, await rpc.loaded())
+
     async def test_reject_changed_peer_before_rpc(self):
         ws = AsyncMock()
         ws.transport = Mock()
@@ -230,6 +269,7 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                             await asyncio.gather(receiver, return_exceptions=True)
                         finally:
                             await second.close()
+                        await self.assert_live_bridge(server, desktop, rpc, tid)
                         listener.cancel()
                         await asyncio.gather(listener, return_exceptions=True)
                 with patch.object(shared, "desktop_process", return_value=True):
