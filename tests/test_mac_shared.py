@@ -99,6 +99,33 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
             observed.touch(mode=0o700)
             self.assertEqual(bundled_cli(desktop), observed.resolve())
 
+    async def test_stdio_followup_without_notification(self):
+        import io
+        from app.services.mac_stdio import forward
+        reader, ws, output, ready = asyncio.StreamReader(), AsyncMock(), io.BytesIO(), Mock()
+        replies = asyncio.Queue()
+        async def incoming():
+            while True:
+                yield await replies.get()
+        ws.__aiter__.side_effect = incoming
+        async with asyncio.timeout(5):
+            task = asyncio.create_task(forward(reader, ws, output, ready))
+            try:
+                for key, method in enumerate(("initialize", "thread/loaded/list"), 1):
+                    reader.feed_data(json.dumps({"method": method, "id": key}).encode() + b"\n")
+                    while ws.send.await_count < key:
+                        await asyncio.sleep(.01)
+                    ready.assert_not_called()
+                    await replies.put(json.dumps({"id": key, "result": {}}))
+                    while len(output.getvalue().splitlines()) < key:
+                        await asyncio.sleep(.01)
+                while not ready.called:
+                    await asyncio.sleep(.01)
+                ready.assert_called_once()
+            finally:
+                reader.feed_eof()
+                await task
+
     async def test_stdio_frames_and_shutdown(self):
         import io
         from app.services.mac_stdio import forward

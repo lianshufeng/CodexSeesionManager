@@ -66,21 +66,24 @@ def launcher(directory, cli):
 async def forward(reader, ws, output, on_initialized):
     initialization_id = None
     accepted = False
+    initialized = False
+    followup_id = None
 
     async def incoming():
-        nonlocal initialization_id
-        initialized = False
+        nonlocal initialization_id, initialized, followup_id
         while line := await reader.readline():
             message = {} if initialized else json.loads(line)
             if message.get("method") == "initialize":
                 initialization_id = message.get("id")
+            elif accepted and followup_id is None and message.get("method"):
+                followup_id = message.get("id")
             await ws.send(line.decode("utf8").rstrip("\r\n"))
-            if accepted and message.get("method") == "initialized":
+            if accepted and not initialized and message.get("method") == "initialized":
                 on_initialized()
                 initialized = True
 
     async def outgoing():
-        nonlocal accepted
+        nonlocal accepted, initialized
         async for frame in ws:
             message = json.loads(frame)
             if initialization_id is not None and message.get("id") == initialization_id and "result" in message:
@@ -88,6 +91,11 @@ async def forward(reader, ws, output, on_initialized):
             data = json.dumps(message, ensure_ascii=False).encode() + b"\n"
             await asyncio.to_thread(output.write, data)
             await asyncio.to_thread(output.flush)
+            # 部分客户端在握手后直接查询。只有第二次请求也成功往返才确认连接。
+            if (not initialized and accepted and followup_id is not None
+                    and message.get("id") == followup_id and "result" in message):
+                on_initialized()
+                initialized = True
 
     tasks = [asyncio.create_task(incoming()), asyncio.create_task(outgoing())]
     try:

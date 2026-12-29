@@ -10,7 +10,8 @@ import tempfile
 import psutil
 from app.services.mac_stdio import bundled_cli, shared_environment
 
-from app.services.mac_shared_server import SharedRPC, desktop_paths, discover, open_shared
+from app.services.mac_shared_server import (SharedRPC, connections, desktop_paths, desktop_process,
+                                            discover, open_shared, shared_path)
 
 
 async def inspect(app, *, cli=None, adapted=False):
@@ -19,7 +20,7 @@ async def inspect(app, *, cli=None, adapted=False):
     version = info["CFBundleShortVersionString"]
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="csm-profile-") as temp:
         env = {"HOME": temp, "CFFIXED_USER_HOME": temp, "CODEX_HOME": f"{temp}/.codex",
-               "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": temp}
+               "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": temp, "GIT_ALLOW_PROTOCOL": "file"}
         Path(env["CODEX_HOME"]).mkdir(mode=0o700)
         observed_cli = None
         if adapted:
@@ -56,6 +57,24 @@ async def inspect(app, *, cli=None, adapted=False):
                         args = proc.cmdline()
                         if "--mac-shared-stdio" in args:
                             modes.add("stdio-adapter")
+                            if desktop_process(desktop):
+                                modes.add("desktop-recognized")
+                            if any(Path(p).name == "server.ready" for p in connections(proc, "laddr")):
+                                modes.add("handshake")
+                            for candidate in proc.children():
+                                if "app-server" not in candidate.cmdline():
+                                    continue
+                                modes.add("server-running")
+                                if connections(proc, "raddr") & connections(candidate, "laddr"):
+                                    modes.add("common-socket")
+                                if desktop_paths(desktop, candidate):
+                                    modes.add("address-resolved")
+                                    try:
+                                        shared_path(desktop, candidate)
+                                    except RuntimeError as exc:
+                                        modes.add(str(exc))
+                                    else:
+                                        modes.add("identity-verified")
                         if "app-server" in args and Path(proc.exe()).name.lower() == "codex":
                             path = Path(proc.exe()).resolve()
                             if path.is_relative_to(app.resolve()):
