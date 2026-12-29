@@ -74,6 +74,7 @@ jobs:
           python tests/run_isolated.py
 
       - name: Build application
+        id: package
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
           set -o pipefail
@@ -84,10 +85,18 @@ jobs:
           }
 
       - name: Verify packaged shared startup and shutdown
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         run: |
           export CSM_TEST_MANAGER="$PWD/build/CodexSeesionManager.app/Contents/MacOS/CodexSeesionManager"
           test -x "$CSM_TEST_MANAGER"
           python tests/run_isolated.py -p test_mac_shared.py -k test_stdio_official_launch_and_cleanup
+
+      - name: Verify HTTPS chain and isolated keychain with packaged proxy
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: |
+          export CSM_TEST_MANAGER="$PWD/build/CodexSeesionManager.app/Contents/MacOS/CodexSeesionManager"
+          test -x "$CSM_TEST_MANAGER"
+          python tests/run_isolated.py -p test_proxy_chain.py
 
       - name: Upload application
         uses: actions/upload-artifact@v4
