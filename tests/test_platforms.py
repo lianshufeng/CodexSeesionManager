@@ -11,6 +11,65 @@ from app.services.app_config_service import AppConfig, AppConfigService
 
 
 class PlatformTests(unittest.TestCase):
+    def test_old_portable_auth(self):
+        import json
+        from app.models import LoadStrategy
+        from app.services.auth_sync_service import AuthSyncService
+        from app.services.codex_local_config_service import CodexLocalConfigService
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+                os.environ, CODEX_SESSION_DATA_DIR=temp, CODEX_HOME=str(Path(temp) / "用户")):
+            service = AuthSyncService()
+            service.source_path.parent.mkdir()
+            self.assertEqual(service.source_path, CodexLocalConfigService().auth_path)
+            service.save_logged_in_auth_file({"tokens": {"refresh_token": "refresh",
+                                                        "access_token": "access", "account_id": "mock"}})
+            self.assertTrue(service.set_auth_note("refresh", "旧版备注")[0])
+            self.assertTrue(service.set_auth_load_strategy("refresh", LoadStrategy.PRIORITY)[0])
+            restored = AuthSyncService()
+            self.assertTrue(restored.activate_auth_file("refresh")[0])
+            row, = restored.list_auth_rows()
+            self.assertEqual((row.note, row.load_strategy), ("旧版备注", LoadStrategy.PRIORITY))
+            self.assertNotIn("_codex_session_manager", json.loads(restored.source_path.read_text("utf8")))
+
+    def test_ui_initialization(self):
+        import tkinter as tk
+        from app.ui.proxy_window import ProxyWindow
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+                os.environ, CODEX_SESSION_DATA_DIR=temp, CODEX_HOME=str(Path(temp) / ".codex")):
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                with patch.object(ProxyWindow, "_start_auto_load_control_server", side_effect=AssertionError):
+                    window = ProxyWindow(root, remote_port=0, ui_check=True)
+                    root.update_idletasks()
+                    self.assertTrue(window.auth_tree.winfo_exists())
+                    self.assertIsNone(window.service.process)
+            finally:
+                root.destroy()
+
+    def test_mac_app_discovery(self):
+        import plistlib
+        from app.services.macos_launch import installations
+        with tempfile.TemporaryDirectory() as temp, patch.object(Path, "home", return_value=Path(temp)):
+            bundle = Path(temp) / "Applications/Codex.app"
+            binary = bundle / "Contents/MacOS/Codex"
+            binary.parent.mkdir(parents=True)
+            binary.touch(mode=0o755)
+            (bundle / "Contents/Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleExecutable": "Codex", "CFBundleShortVersionString": "1.2.3"}))
+            self.assertIn(("Codex", binary, bundle, "1.2.3"), list(installations()))
+
+    def test_diagnostics_excludes_paths_and_passwords(self):
+        from app.services.self_test import diagnostics
+        from unittest.mock import Mock
+        proxy = Mock(process=None, password="secret-value")
+        proxy._proxy_logger_script.return_value = Path("private/test.py")
+        proxy.is_certificate_installed.return_value = False
+        report = diagnostics(proxy)
+        self.assertNotIn("private", str(report))
+        self.assertNotIn("secret-value", str(report))
+        self.assertFalse(report["代理进程运行中"])
+
     def test_exact_archive(self):
         from app.services.platform_update import select_asset
         assets = [{"name": f"CodexSeesionManager-1.2.3-{target}.zip",

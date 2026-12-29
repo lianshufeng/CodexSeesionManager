@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from app.models import RelayConfig
+from app.utils.path_utils import codex_home as default_codex_home
 
 
 _PROVIDER_ID = "codex_session_relay"
@@ -24,8 +24,7 @@ class RelayActivationResult:
 
 class CodexLocalConfigService:
     def __init__(self, codex_home: Path | None = None) -> None:
-        user_profile = os.environ.get("USERPROFILE") or str(Path.home())
-        self.codex_home = codex_home or Path(user_profile) / ".codex"
+        self.codex_home = codex_home or default_codex_home()
         self.config_path = self.codex_home / "config.toml"
         self.auth_path = self.codex_home / "auth.json"
         self.env_path = self.codex_home / ".env"

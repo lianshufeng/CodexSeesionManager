@@ -106,8 +106,16 @@ jobs:
       - name: Windows isolated tests
         shell: pwsh
         run: |
+          python -m playwright install chromium --only-shell
+          if ($LASTEXITCODE) { throw "Headless browser installation failed" }
+          $env:CSM_TEST_CHROMIUM = (Get-ChildItem "$env:LOCALAPPDATA/ms-playwright/chromium_headless_shell-*" -Recurse -Filter "chrome-headless-shell.exe" | Select-Object -First 1).FullName
+          if (!$env:CSM_TEST_CHROMIUM) { throw "Missing isolated test browser" }
           python tests/run_isolated.py
           if ($LASTEXITCODE) { throw "Windows regression tests failed" }
+
+      - name: Check packaged Windows EXE
+        shell: pwsh
+        run: |
           if (Test-Path "$env:BUILD_EXE_DIR\.mitmproxy") { throw "Unexpected certificate directory" }
           $process = Start-Process "$env:BUILD_EXE_DIR\codex_session.exe" -ArgumentList "--self-test" -WindowStyle Hidden -PassThru
           if (!$process.WaitForExit(120000) -or $process.ExitCode -ne 0) { throw "EXE self-test failed" }

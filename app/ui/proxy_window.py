@@ -111,7 +111,7 @@ class CodexProcessRow:
 
 
 class ProxyWindow:
-    def __init__(self, root: tk.Tk, remote_port: int | None = None) -> None:
+    def __init__(self, root: tk.Tk, remote_port: int | None = None, *, ui_check=False) -> None:
         self.root = root
         self.config_service = AppConfigService()
         loaded_config = self.config_service.load()
@@ -266,7 +266,7 @@ class ProxyWindow:
         self._expected_retry_quota_drops: dict[str, float] = {}
         self._auto_load_control_stop = Event()
         self._auto_load_control_socket: socket.socket | None = None
-        self._auto_load_control_port = self._start_auto_load_control_server()
+        self._auto_load_control_port = 0 if ui_check else self._start_auto_load_control_server()
         self._proxy_restart_lock = Lock()
         self._proxy_restart_pending = False
         self._port_entry: ttk.Entry | None = None
@@ -320,6 +320,10 @@ class ProxyWindow:
         self._tray_icon: pystray.Icon | None = None
 
         self._build_ui()
+        if ui_check:
+            self._token_history_service.stop()
+            self._low_price_seller_info_executor.shutdown(wait=False, cancel_futures=True)
+            return
         self._cleanup_old_update_files()
         self.root.after(50, self._drain_ui_queue)
         self.root.after(_TRAY_WATCHDOG_INTERVAL_MS, self._tray_icon_watchdog)
@@ -423,6 +427,8 @@ class ProxyWindow:
 
         actions = ttk.Frame(top)
         actions.pack(side="right", anchor="e")
+        self._diagnose_button = ttk.Button(actions, text="诊断", width=5, command=self._diagnose)
+        self._diagnose_button.pack(side="right", padx=(8, 0))
 
         cloud_button = ttk.Button(actions, text="☁", width=3, command=self.open_cloud_storage_window)
         cloud_button.pack(side="right", padx=(8, 0))
@@ -2478,6 +2484,31 @@ class ProxyWindow:
         self._update_toggle_button()
         self._set_busy(False)
         self._set_config_editable(True)
+
+    def _diagnose(self):
+        from app.services.self_test import diagnostics
+        from tkinter import filedialog
+
+        def show(report):
+            self._diagnose_button.config(state=tk.NORMAL)
+            detail = "\n".join(f"{key}    {value}" for key, value in report.items())
+            if messagebox.askyesno("环境诊断", detail + "\n\n是否导出以上信息？"):
+                path = filedialog.asksaveasfilename(initialfile="diagnostics.json", defaultextension=".json")
+                if path:
+                    try:
+                        Path(path).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+                    except OSError as exc:
+                        messagebox.showerror("保存失败", str(exc))
+
+        def worker():
+            try:
+                report = diagnostics(self.service)
+            except Exception as exc:
+                report = {"诊断异常": type(exc).__name__}
+            self._post_ui(lambda: show(report))
+
+        self._diagnose_button.config(state=tk.DISABLED)
+        Thread(target=worker, daemon=True).start()
 
     def install_certificate(self) -> None:
         ok, message = self.service.install_certificate()
@@ -5613,6 +5644,9 @@ del "%~f0" >nul 2>nul
         self.root.destroy()
 
     def _open_app_server_mqtt(self) -> None:
+        if sys.platform == "darwin":
+            messagebox.showinfo("远程服务", "macOS 尚未支持连接桌面版的 App Server。远程状态和依赖它的自动恢复暂不可用。")
+            return
         dialog = self._app_server_mqtt_window
         if dialog is not None and dialog.window.winfo_exists():
             dialog.show()

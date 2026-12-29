@@ -34,11 +34,24 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install Mosquitto
+      - name: Build standalone Mosquitto
         timeout-minutes: 10
         run: |
-          brew install mosquitto
-          echo "$(brew --prefix mosquitto)/sbin" >> "$GITHUB_PATH"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o broker.tgz https://mosquitto.org/files/source/mosquitto-2.0.22.tar.gz
+          echo "2f752589ef7db40260b633fbdb536e9a04b446a315138d64a7ff3c14e2de6b68  broker.tgz" | shasum -a 256 -c -
+          tar xzf broker.tgz
+          cd mosquitto-2.0.22
+          ssl="$(brew --prefix openssl@3)"
+          test -f "$ssl/lib/libcrypto.a"
+          make -C src -j 3 WITH_DOCS=no WITH_CJSON=no CPPFLAGS="-I$ssl/include" \
+            BROKER_LDADD="$ssl/lib/libssl.a $ssl/lib/libcrypto.a -ldl -lm"
+          cp src/mosquitto .
+          cp "$ssl/LICENSE.txt" OPENSSL-LICENSE.txt || curl -fsSL --retry 3 https://raw.githubusercontent.com/openssl/openssl/openssl-3.0/LICENSE.txt -o OPENSSL-LICENSE.txt
+          otool -L ./mosquitto
+          if otool -L ./mosquitto | grep -E '/usr/local/|/opt/homebrew/'; then exit 1; fi
+          ./mosquitto -h
+          echo "$PWD" >> "$GITHUB_PATH"
 
       - name: Install dependencies
         run: |
@@ -50,14 +63,18 @@ jobs:
         run: |
           python -m compileall -q app main.py mitmdump_entry.py
           python -c 'from app.services.response_token_speed_service import prepare_tokenizer_cache; from pathlib import Path; prepare_tokenizer_cache(Path("app/services/tokenizer_cache"))'
-          python tests/run_isolated.py -p test_platforms.py
-          python tests/run_isolated.py -p test_quota_recovery.py
-          python tests/run_isolated.py -p test_first_text_timeout.py
-          python tests/run_isolated.py -p test_browser_auth.py
+          python -m playwright install chromium --only-shell
+          export CSM_TEST_CHROMIUM="$(find "$HOME/Library/Caches/ms-playwright" -type f \( -name chrome-headless-shell -o -name headless_shell \) -print -quit)"
+          test -x "$CSM_TEST_CHROMIUM"
+          python tests/run_isolated.py
 
       - name: Build application
         run: |
-          bash build.sh
+          set -o pipefail
+          bash build.sh 2>&1 | tee "$RUNNER_TEMP/pack.log" || {
+            tail -n 8 "$RUNNER_TEMP/pack.log" | while IFS= read -r line; do echo "::error::${line:0:400}"; done
+            exit 1
+          }
 
       - name: Upload application
         uses: actions/upload-artifact@v4

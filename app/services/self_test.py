@@ -7,6 +7,25 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import platform
+import sys
+
+
+def diagnostics(proxy):
+    from app.services.mosquitto_broker import find_mosquitto
+    from app.version import APP_VERSION
+    from app.utils.path_utils import data_root
+    report = {"版本": APP_VERSION, "系统": platform.system(), "架构": platform.machine(),
+              "系统版本": platform.mac_ver()[0] if sys.platform == "darwin" else platform.release(),
+              "数据目录可写": os.access(data_root(), os.W_OK),
+              "代理进程运行中": bool(proxy.process and proxy.process.poll() is None),
+              "代理插件存在": proxy._proxy_logger_script().is_file(),
+              "Mosquitto 存在": find_mosquitto() is not None}
+    try:
+        report["代理证书受信任"] = proxy.is_certificate_installed()
+    except (OSError, subprocess.SubprocessError):
+        report["代理证书受信任"] = "检查失败"
+    return report
 
 
 def _port():
@@ -35,10 +54,18 @@ def run():
         from app.services.mosquitto_broker import find_mosquitto
         from app.utils.path_utils import app_root
         from app.version import APP_VERSION
-        from PIL import Image
-        icon = app_root() / "icon" / "tray_icon.png"
-        if icon.is_file():
-            Image.open(icon).load()
+        import tkinter as tk
+        from app.ui.proxy_window import ProxyWindow
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            window = ProxyWindow(root, remote_port=0, ui_check=True)
+            if not window._get_icon_path().is_file():
+                raise RuntimeError("缺少托盘图标")
+            window._load_tray_icon().load()
+            root.update_idletasks()
+        finally:
+            root.destroy()
         db = sqlite3.connect(directory / "check.sqlite3")
         try:
             db.execute("CREATE TABLE test (id INTEGER)")

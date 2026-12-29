@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import hashlib
 import tempfile
 from functools import wraps
@@ -12,7 +11,7 @@ import traceback
 from threading import Event, Lock, RLock, Thread
 from typing import Callable
 
-from app.utils.path_utils import data_root
+from app.utils.path_utils import codex_home, data_root
 from app.models import CREDENTIAL_TYPE_CODEX_AUTH, LoadStrategy, LoginCredentials
 
 
@@ -63,8 +62,7 @@ class AuthSyncService:
         target_dir: Path | None = None,
         interval_seconds: float = 1.0,
     ) -> None:
-        user_profile = os.environ.get("USERPROFILE") or str(Path.home())
-        self.source_path = source_path or Path(user_profile) / ".codex" / "auth.json"
+        self.source_path = source_path or codex_home() / "auth.json"
         self.target_dir = target_dir or data_root() / "auth"
         self.interval_seconds = interval_seconds
         self._stop_event = Event()

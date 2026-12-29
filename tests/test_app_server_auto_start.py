@@ -197,6 +197,7 @@ class RemoteWindowAcceptance(unittest.TestCase):
 
 
 class DesktopLaunchAcceptance(unittest.TestCase):
+    @patch("sys.platform", "win32")
     def test_normal_and_packaged_launch_schedule_auto_injection(self):
         for app_id in (None, 'Isolated!App'):
             with self.subTest(app_id=app_id):

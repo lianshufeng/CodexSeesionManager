@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import sys
 import os
+import sys
 from pathlib import Path
 
 
@@ -9,6 +9,12 @@ def app_root() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parents[2]
+
+
+def codex_home() -> Path:
+    if location := os.environ.get("CODEX_HOME"):
+        return Path(location).expanduser().resolve()
+    return Path.home() / ".codex"
 
 
 def data_root() -> Path:

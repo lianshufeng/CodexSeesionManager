@@ -20,11 +20,9 @@ def find_mosquitto() -> Path | None:
         Path(os.environ.get('ProgramFiles', '')) / 'mosquitto' / 'mosquitto.exe',
     ]
     if sys.platform == "darwin":
-        candidates.extend([
-            app_root() / 'mosquitto' / 'mosquitto',
-            Path('/opt/homebrew/bin/mosquitto'),
-            Path('/usr/local/bin/mosquitto'),
-        ])
+        candidates = [app_root() / 'mosquitto' / 'mosquitto']
+        if getattr(sys, "frozen", False):
+            return candidates[0] if candidates[0].is_file() else None
     if executable := shutil.which('mosquitto'):
         candidates.append(Path(executable))
     return next((path for path in candidates if path.is_file()), None)

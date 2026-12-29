@@ -40,7 +40,7 @@ if mosquitto_exe is not None:
     include_files.append((str(mosquitto_exe), f"mosquitto/{mosquitto_name}"))
     for dll in mosquitto_exe.parent.glob("*.dll"):
         include_files.append((str(dll), f"mosquitto/{dll.name}"))
-    for name in ("NOTICE.md", "edl-v10", "epl-v20", "LICENSE.txt"):
+    for name in ("NOTICE.md", "edl-v10", "epl-v20", "LICENSE.txt", "OPENSSL-LICENSE.txt"):
         license_file = mosquitto_exe.parent / name
         if license_file.is_file():
             include_files.append((str(license_file), f"mosquitto/{name}"))

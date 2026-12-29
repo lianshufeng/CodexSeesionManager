@@ -39,8 +39,16 @@ def run():
                    TMP=temp, TEMP=temp, TMPDIR=temp, CODEX_HOME=str(home / ".codex"),
                    CODEX_SESSION_DATA_DIR=str(work), PYTHONUTF8="1", PYTHONNOUSERSITE="1",
                    CODEX_TOKEN_LEDGER_PATH=str(base / "ledger.sqlite3"), NO_PROXY="*")
-        return subprocess.call([sys.executable, "-B", "-m", "unittest", "discover",
-                                "-s", "tests", "-v", *sys.argv[1:]], cwd=work, env=env)
+        args = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v", *sys.argv[1:]]
+        if not os.environ.get("GITHUB_ACTIONS"):
+            return subprocess.call(args, cwd=work, env=env)
+        result = subprocess.run(args, cwd=work, env=env, stderr=subprocess.PIPE, encoding="utf8", errors="replace")
+        print(result.stderr, file=sys.stderr)
+        if result.returncode:
+            for line in result.stderr.splitlines():
+                if line.startswith(("FAIL:", "ERROR:", "AssertionError:", "ModuleNotFoundError:")):
+                    print("::error::" + line[:400].replace("%", "%25"))
+        return result.returncode
 
 
 if __name__ == "__main__":
