@@ -114,5 +114,5 @@ if __name__ == "__main__":
             print("::notice::Using pinned official CLI only for the isolated listener check")
         print("::notice::Checking automatic desktop discovery without changing the desktop CLI")
         if not asyncio.run(inspect(app, cli=cli))[0]:
-            print("::warning::No verified desktop connection. Direct attachment remains unsupported by this desktop build.")
-            sys.exit(0)
+            print("::error::No verified shared desktop App Server. Release blocked.")
+            sys.exit(1)
