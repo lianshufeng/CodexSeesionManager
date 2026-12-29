@@ -23,8 +23,7 @@ async def inspect(app, *, cli=None):
         observed_cli = None
         if cli is not None:
             server = await asyncio.create_subprocess_exec(
-                str(cli), "app-server", "daemon", "bootstrap", "--remote-control",
-                env=env, cwd=temp,
+                str(cli), "app-server", "--listen", "unix://", env=env, cwd=temp,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             control = Path(env["CODEX_HOME"]) / "app-server-control/app-server-control.sock"
             for _ in range(100):
@@ -33,7 +32,7 @@ async def inspect(app, *, cli=None):
                 await asyncio.sleep(.1)
             if not control.is_socket():
                 await cleanup(server)
-                print("::error::Official remote-control daemon did not create its control socket")
+                print("::error::Official Unix listener unavailable")
                 return False, None
         child = await asyncio.create_subprocess_exec(
             str(binary), f"--user-data-dir={temp}/profile", env=env, cwd=temp,
@@ -50,7 +49,6 @@ async def inspect(app, *, cli=None):
                     try:
                         args = proc.cmdline()
                         if "app-server" in args and Path(proc.exe()).name.lower() == "codex":
-                            print("::notice::Observed desktop CLI " + str(proc.exe()) + " args=" + " ".join(args[:12]))
                             path = Path(proc.exe()).resolve()
                             if path.is_relative_to(app.resolve()):
                                 observed_cli = path
