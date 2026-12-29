@@ -29,6 +29,13 @@ def run():
         }}
         if os.environ.get("CSM_TEST_CHROMIUM"):
             env["CSM_TEST_CHROMIUM"] = os.environ["CSM_TEST_CHROMIUM"]
+        elif sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+            # 切换到临时用户目录前定位测试浏览器，不读取个人浏览器配置。
+            cache_dir = Path(os.environ["LOCALAPPDATA"]) / "ms-playwright"
+            shells = cache_dir.glob("chromium_headless_shell-*/**/chrome-headless-shell.exe")
+            latest = max((p for p in shells if p.is_file()), key=lambda p: p.stat().st_mtime, default=None)
+            if latest:
+                env["CSM_TEST_CHROMIUM"] = str(latest)
         if sys.platform == "darwin" and os.environ.get("CSM_TEST_CODEX"):
             env["CSM_TEST_CODEX"] = os.environ["CSM_TEST_CODEX"]
             if os.environ.get("CSM_TEST_MANAGER"):
