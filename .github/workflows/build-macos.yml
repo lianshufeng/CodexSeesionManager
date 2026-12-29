@@ -74,7 +74,8 @@ jobs:
         run: |
           set -o pipefail
           bash build.sh 2>&1 | tee "$RUNNER_TEMP/pack.log" || {
-            tail -n 8 "$RUNNER_TEMP/pack.log" | while IFS= read -r line; do echo "::error::${line:0:400}"; done
+            grep -Ei 'error|failed|not found|missing|exception|no module|cannot|panic|fatal' "$RUNNER_TEMP/pack.log" | tail -n 8 | while IFS= read -r line; do echo "::error::${line:0:400}"; done
+            tail -n 2 "$RUNNER_TEMP/pack.log" | while IFS= read -r line; do echo "::error::${line:0:400}"; done
             exit 1
           }
 

@@ -70,7 +70,7 @@ setup(
             "include_files": include_files,
             "include_msvcr": sys.platform == "win32",
             "includes": ["frida._frida"] + (["win32crypt"] if sys.platform == "win32" else []),
-            "packages": ["mitmproxy", "mitmproxy_rs"] + (["mitmproxy_windows"] if sys.platform == "win32" else []) + ["psutil", "websocket", "pystray", "PIL", "app", "tiktoken", "tiktoken_ext", "tzdata", "playwright", "pyotp", "frida", "amqtt"],
+            "packages": ["mitmproxy", "mitmproxy_rs"] + (["mitmproxy_windows"] if sys.platform == "win32" else ["mitmproxy_macos"]) + ["psutil", "websocket", "pystray", "PIL", "app", "tiktoken", "tiktoken_ext", "tzdata", "playwright", "pyotp", "frida", "amqtt"],
             "excludes": []  # 不需要的库可以排除掉
         }
     }
