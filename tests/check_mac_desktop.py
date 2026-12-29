@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 import psutil
-from app.services.mac_stdio import shared_environment
+from app.services.mac_stdio import bundled_cli, shared_environment
 
 from app.services.mac_shared_server import SharedRPC, desktop_paths, discover, open_shared
 
@@ -24,6 +24,8 @@ async def inspect(app, *, cli=None, adapted=False):
         observed_cli = None
         if adapted:
             os.environ["CODEX_SESSION_DATA_DIR"] = temp
+            if cli.is_relative_to(app.resolve()) and bundled_cli(binary) != cli:
+                raise RuntimeError("共享启动选择的 CLI 与桌面端实际使用的 CLI 不一致")
             env = shared_environment(binary, env)
         elif cli is not None:
             server = await asyncio.create_subprocess_exec(
@@ -125,6 +127,15 @@ if __name__ == "__main__":
         print("::notice::Checking automatic desktop discovery without changing the desktop CLI")
         if not asyncio.run(inspect(app, cli=cli))[0]:
             print("::notice::Testing desktop stdio adapter with private Unix socket")
-            if not asyncio.run(inspect(app, cli=cli, adapted=True))[0]:
+            try:
+                verified, _ = asyncio.run(inspect(app, cli=cli, adapted=True))
+            except Exception as exc:
+                import traceback
+                frame = traceback.extract_tb(exc.__traceback__)[-1]
+                detail = str(exc) if type(exc) is RuntimeError and frame.filename.endswith(
+                    ("mac_stdio.py", "check_mac_desktop.py", "mac_shared_server.py")) else ""
+                print(f"::error::Shared startup {type(exc).__name__} in {Path(frame.filename).name}:{frame.lineno} {detail}")
+                sys.exit(1)
+            if not verified:
                 print("::error::No verified shared desktop App Server. Release blocked.")
                 sys.exit(1)

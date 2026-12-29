@@ -31,6 +31,8 @@ def run():
             env["CSM_TEST_CHROMIUM"] = os.environ["CSM_TEST_CHROMIUM"]
         if sys.platform == "darwin" and os.environ.get("CSM_TEST_CODEX"):
             env["CSM_TEST_CODEX"] = os.environ["CSM_TEST_CODEX"]
+            if os.environ.get("CSM_TEST_MANAGER"):
+                env["CSM_TEST_MANAGER"] = os.environ["CSM_TEST_MANAGER"]
         cache = root / "app/services/tokenizer_cache"
         for resource in cache.glob("????????????????????????????????????????"):
             if resource.is_file() and all(c in "0123456789abcdef" for c in resource.name):

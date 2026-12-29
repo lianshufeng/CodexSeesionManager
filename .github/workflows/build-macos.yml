@@ -65,6 +65,7 @@ jobs:
           npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/csm-cli" @openai/codex@0.180.0 || { echo "::error::Codex CLI installation failed"; exit 1; }
           export CSM_TEST_CODEX="$(find "$RUNNER_TEMP/csm-cli" -type f -name codex -print -quit)"
           test -x "$CSM_TEST_CODEX" || { echo "::error::Missing native Codex CLI"; exit 1; }
+          echo "CSM_TEST_CODEX=$CSM_TEST_CODEX" >> "$GITHUB_ENV"
           python -m compileall -q app main.py mitmdump_entry.py
           python -c 'from app.services.response_token_speed_service import prepare_tokenizer_cache; from pathlib import Path; prepare_tokenizer_cache(Path("app/services/tokenizer_cache"))'
           python -m playwright install chromium --only-shell
@@ -81,6 +82,12 @@ jobs:
             tail -n 2 "$RUNNER_TEMP/pack.log" | while IFS= read -r line; do echo "::error::${line:0:400}"; done
             exit 1
           }
+
+      - name: Verify packaged shared startup and shutdown
+        run: |
+          export CSM_TEST_MANAGER="$PWD/build/CodexSeesionManager.app/Contents/MacOS/CodexSeesionManager"
+          test -x "$CSM_TEST_MANAGER"
+          python tests/run_isolated.py -p test_mac_shared.py -k test_stdio_official_launch_and_cleanup
 
       - name: Upload application
         uses: actions/upload-artifact@v4

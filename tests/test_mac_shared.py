@@ -41,6 +41,20 @@ async def local_turn(rpc, tid):
 
 
 class SharedTests(unittest.IsolatedAsyncioTestCase):
+    def test_bundled_cli_requires_unique_executable(self):
+        from app.services.mac_stdio import bundled_cli
+        with tempfile.TemporaryDirectory() as tmp:
+            contents = Path(tmp) / "Codex.app/Contents"
+            desktop = contents / "MacOS/Codex"
+            for arch in ("arm64", "x64"):
+                cli = contents / "Resources" / arch / "codex"
+                cli.parent.mkdir(parents=True)
+                cli.touch(mode=0o700)
+                if arch == "arm64":
+                    self.assertEqual(bundled_cli(desktop), cli.resolve())
+            with self.assertRaisesRegex(RuntimeError, "唯一"):
+                bundled_cli(desktop)
+
     async def test_stdio_frames_and_shutdown(self):
         import io
         from app.services.mac_stdio import forward
@@ -81,6 +95,9 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
         from app.services.mac_stdio import launcher
 
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="csm-") as tmp:
+            if manager := os.environ.get("CSM_TEST_MANAGER"):
+                self.enterContext(patch.object(sys, "executable", manager))
+                self.enterContext(patch.object(sys, "frozen", True, create=True))
             wrapper = launcher(Path(tmp), Path(os.environ["CSM_TEST_CODEX"]))
             child = await asyncio.create_subprocess_exec(
                 wrapper, "app-server", cwd=tmp, env=dict(os.environ, HOME=tmp, CODEX_HOME=tmp),
@@ -98,7 +115,15 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                     server, = psutil.Process(child.pid).children()
                     with patch.object(shared, "desktop_process", return_value=True):
                         ws, identity = await shared.open_shared(desktop, server)
-                    await ws.close()
+                    rpc = shared.SharedRPC(ws)
+                    listener = asyncio.create_task(rpc.receive())
+                    try:
+                        await rpc.initialize()
+                        self.assertEqual(await rpc.loaded(), set())
+                    finally:
+                        listener.cancel()
+                        await asyncio.gather(listener, return_exceptions=True)
+                        await ws.close()
                     child.stdin.close()
                     self.assertEqual(await child.wait(), 0)
                     self.assertFalse(Path(identity[0]).exists())
