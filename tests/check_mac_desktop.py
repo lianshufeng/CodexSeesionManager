@@ -49,6 +49,7 @@ async def inspect(app, *, cli=None):
                     try:
                         args = proc.cmdline()
                         if "app-server" in args and Path(proc.exe()).name.lower() == "codex":
+                            print("::notice::Observed desktop CLI " + str(proc.exe()) + " args=" + " ".join(args[:12]))
                             path = Path(proc.exe()).resolve()
                             if path.is_relative_to(app.resolve()):
                                 observed_cli = path
