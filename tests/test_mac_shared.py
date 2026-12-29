@@ -15,6 +15,31 @@ import psutil
 from app.services import mac_shared_server as shared
 
 
+async def respond_locally(reader, writer):
+    try:
+        headers = await reader.readuntil(b"\r\n\r\n")
+        for line in headers.splitlines():
+            if line.lower().startswith(b"content-length:"):
+                await reader.readexactly(int(line.split(b":")[1]))
+        body = b'data: {"type":"response.created","response":{"id":"test"}}\n\n' \
+               b'data: {"type":"response.completed","response":{"id":"test","status":"completed","output":[]}}\n\n'
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + body)
+        await writer.drain()
+    finally:
+        writer.close()
+
+
+async def local_turn(rpc, tid):
+    result = await rpc.call("turn/start", {"threadId": tid, "input": [{"type": "text", "text": "test"}]})
+    if "error" in result:
+        raise RuntimeError("本地测试轮次启动失败")
+    async with asyncio.timeout(15):
+        while True:
+            event = await rpc.events.get()
+            if event["method"] == "turn/completed" and event["params"]["threadId"] == tid:
+                return event["params"]["turn"]
+
+
 class SharedTests(unittest.IsolatedAsyncioTestCase):
     async def test_reject_changed_peer_before_rpc(self):
         ws = AsyncMock()
@@ -144,6 +169,14 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="csm-") as tmp:
             path = Path(tmp) / "test.sock"
+            http = await asyncio.start_server(respond_locally, "127.0.0.1", 0)
+            self.addAsyncCleanup(http.wait_closed)
+            self.addCleanup(http.close)
+            port = http.sockets[0].getsockname()[1]
+            (Path(tmp) / "config.toml").write_text(
+                'model_provider = "fixture"\nmodel = "gpt-5"\n[model_providers.fixture]\n'
+                f'name = "fixture"\nbase_url = "http://127.0.0.1:{port}/v1"\nwire_api = "responses"\n',
+                encoding="utf8")
             child = await asyncio.create_subprocess_exec(
                 os.environ["CSM_TEST_CODEX"], "app-server", "--listen", f"unix://{path}",
                 cwd=tmp, env=dict(os.environ, CODEX_HOME=tmp, HOME=tmp),
@@ -164,6 +197,8 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("result", reply)
                         tid = reply["result"]["thread"]["id"]
                         self.assertIn(tid, await rpc.loaded())
+                        # 官方服务在第一轮才创建会话记录。请求仅发给上面的回环测试服务。
+                        self.assertEqual((await local_turn(rpc, tid))["status"], "completed")
                         # 只替换测试客户端的应用名称，连接路径、权限和对端 PID 都由系统提供。
                         with patch.object(shared, "desktop_process", return_value=True):
                             second, _ = await shared.open_shared(desktop, server)
@@ -172,16 +207,31 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                             receiver = tasks.create_task(other.receive())
                             await other.initialize()
                             self.assertIn(tid, await other.loaded())
-                            result = await other.call("thread/resume", {"threadId": tid, "excludeTurns": True})
+                            result = {}
+                            for _ in range(5):
+                                result = await other.call("thread/resume", {"threadId": tid, "excludeTurns": True})
+                                if "no rollout found" not in str(result.get("error", {}).get("message", "")):
+                                    break
+                                await asyncio.sleep(1)
                             if "error" in result:
                                 print("::error::thread/resume " + str(result["error"].get("message"))[:200])
                             self.assertEqual(result.get("result", {}).get("thread", {}).get("id"), tid,
                                              "第二个客户端无法订阅已加载的会话")
                             self.assertIn(tid, await rpc.loaded())
+                            turn = await local_turn(rpc, tid)
+                            async with asyncio.timeout(10):
+                                while True:
+                                    event = await other.events.get()
+                                    if event["method"] == "turn/completed":
+                                        self.assertEqual(event["params"]["threadId"], tid)
+                                        self.assertEqual(event["params"]["turn"]["id"], turn["id"])
+                                        break
                             receiver.cancel()
+                            await asyncio.gather(receiver, return_exceptions=True)
                         finally:
                             await second.close()
                         listener.cancel()
+                        await asyncio.gather(listener, return_exceptions=True)
                 with patch.object(shared, "desktop_process", return_value=True):
                     with self.assertRaises(RuntimeError):
                         shared.shared_path(desktop, server)

@@ -82,13 +82,26 @@ class StatusBridge:
                 await self.observe({"method": "thread/closed", "params": {"threadId": tid}})
             for tid in loaded - self.subscribed:
                 await self.check()
+                if tid not in self.states:
+                    snapshot = await self.rpc.call("thread/read", {"threadId": tid, "includeTurns": False})
+                    current = snapshot.get("result", {}).get("thread", {})
+                    if current.get("id") == tid and current.get("status", {}).get("type"):
+                        await self.observe({"method": "thread/status/changed",
+                                            "params": {"threadId": tid, "status": current["status"]}})
                 # 仅订阅当前实例已经加载的会话，不扫描历史记录或创建新会话。
-                reply = await self.rpc.call("thread/resume", {"threadId": tid, "excludeTurns": True})
+                reply = {}
+                for _ in range(5):
+                    reply = await self.rpc.call("thread/resume", {"threadId": tid, "excludeTurns": True})
+                    if "no rollout found" not in str(reply.get("error", {}).get("message", "")):
+                        break
+                    await asyncio.sleep(1)
                 thread = reply.get("result", {}).get("thread", {})
                 if thread.get("id") != tid:
                     if tid not in self.failed:
                         self.failed.add(tid)
-                        self.service._record("会话订阅失败", "稍后重试", tid)
+                        reason = str(reply.get("error", {}).get("message", ""))
+                        waiting = "no rollout found" in reason
+                        self.service._record("等待首轮会话记录" if waiting else "会话订阅失败", "稍后重试", tid)
                     continue
                 self.failed.discard(tid)
                 self.subscribed.add(tid)
