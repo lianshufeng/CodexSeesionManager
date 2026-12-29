@@ -1240,13 +1240,14 @@ class ProxyLoggerAddon:
                 self._arm_first_text(flow, key, state, received_at)
         if state and first_text:
             delay = max(0, received_at - state.created)
-            if delay >= FIRST_TEXT_TIMEOUT_SECONDS:
+            deadline = state.created + FIRST_TEXT_TIMEOUT_SECONDS
+            if received_at >= deadline:
                 self._expire_first_text(flow, key, state)
             self._finish_first_text(*key)
             if state.expired:
                 state.late_delay = delay
             else:
-                if delay < FIRST_TEXT_TIMEOUT_SECONDS:
+                if received_at < deadline:
                     self._record_response_progress(state, received_at)
                 loop.create_task(self._report_first_text_delay(token, state.created, delay))
         elif state and event == "response.output_item.added" and state.timer is not None:

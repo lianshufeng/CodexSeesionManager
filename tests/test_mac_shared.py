@@ -110,9 +110,11 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
                     child.stdin.write(b'{"method":"initialized"}\n')
                     await child.stdin.drain()
                     desktop = psutil.Process()
-                    while not shared.desktop_paths(desktop):
-                        await asyncio.sleep(.1)
                     server, = psutil.Process(child.pid).children()
+                    while not shared.desktop_paths(desktop) & shared.connections(server, "laddr"):
+                        if child.returncode is not None:
+                            self.fail("适配器在桌面握手后提前退出")
+                        await asyncio.sleep(.1)
                     with patch.object(shared, "desktop_process", return_value=True):
                         ws, identity = await shared.open_shared(desktop, server)
                     rpc = shared.SharedRPC(ws)
