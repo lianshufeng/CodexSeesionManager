@@ -145,10 +145,43 @@ async def serve(args):
                     await child.wait()
 
 
+def stdio_command(args):
+    # 桌面版本可能在子命令前传递全局配置，或显式要求标准输入输出。
+    index = 1
+    while index < len(args) and args[index] != "app-server":
+        option = args[index]
+        if option in ("-c", "--config", "--enable", "--disable", "--profile", "-p"):
+            index += 2
+        elif option.startswith(("--config=", "--enable=", "--disable=", "--profile=")):
+            index += 1
+        else:
+            return None
+    if index >= len(args):
+        return None
+    command = args[:index + 1]
+    index += 1
+    while index < len(args):
+        arg = args[index]
+        if arg in ("proxy", "generate-ts", "generate-json-schema", "--help", "--version"):
+            return None
+        if arg == "--listen":
+            index += 1
+            if index >= len(args) or args[index] != "stdio://":
+                return None
+        elif arg.startswith("--listen="):
+            if arg != "--listen=stdio://":
+                return None
+        else:
+            command.append(arg)
+        index += 1
+    return command
+
+
 def run(args):
     os.environ.pop("CODEX_CLI_PATH", None)
-    if args[1:2] != ["app-server"] or any(arg.split("=")[0] in {"--listen", "proxy", "generate-ts",
-                                                               "generate-json-schema", "--help", "--version"}
-                                         for arg in args[2:]):
+    command = stdio_command(args)
+    if os.environ.pop("CSM_TEST_DESKTOP_TRACE", None) == "1" and "app-server" in args:
+        (Path.home() / ("launcher-stdio" if command else "launcher-passthrough")).touch(mode=0o600)
+    if command is None:
         os.execv(args[0], args)
-    asyncio.run(serve(args))
+    asyncio.run(serve(command))

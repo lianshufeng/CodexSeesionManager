@@ -41,6 +41,15 @@ async def local_turn(rpc, tid):
 
 
 class SharedTests(unittest.IsolatedAsyncioTestCase):
+    def test_only_local_stdio_launch_is_adapted(self):
+        from app.services.mac_stdio import stdio_command
+        base = ["codex", "-c", "color=false", "--enable=test", "app-server"]
+        for listen in ([], ["--listen", "stdio://"], ["--listen=stdio://"]):
+            self.assertEqual(stdio_command(base + listen), base)
+        for suffix in (["proxy"], ["--listen=unix://"], ["--listen", "ws://localhost:1234"], ["--help"]):
+            self.assertIsNone(stdio_command(base + suffix))
+        self.assertIsNone(stdio_command(["codex", "exec", "app-server"]))
+
     def test_source_adapter_checks_real_interpreter_and_entry(self):
         desktop, child = Mock(), Mock()
         desktop.net_connections.return_value = []

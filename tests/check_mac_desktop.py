@@ -28,6 +28,7 @@ async def inspect(app, *, cli=None, adapted=False):
             if cli.is_relative_to(app.resolve()) and bundled_cli(binary) != cli:
                 raise RuntimeError("共享启动选择的 CLI 与桌面端实际使用的 CLI 不一致")
             env = shared_environment(binary, env)
+            env["CSM_TEST_DESKTOP_TRACE"] = "1"
         elif cli is not None:
             server = await asyncio.create_subprocess_exec(
                 str(cli), "app-server", "--listen", "unix://", env=env, cwd=temp,
@@ -118,6 +119,8 @@ async def inspect(app, *, cli=None, adapted=False):
                         listener.cancel()
                         await asyncio.gather(listener, return_exceptions=True)
                         await ws.close()
+            if adapted:
+                modes.update(p.name for p in Path(temp).glob("launcher-*"))
             print(f"::warning::Desktop {version} sharing NOT verified. Observed transports: {sorted(modes)}")
             return False, observed_cli
         finally:
