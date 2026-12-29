@@ -21,7 +21,7 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: macos-26
+            runner: macos-15
           - arch: x64
             runner: macos-26-intel
 
@@ -109,7 +109,8 @@ jobs:
             build/*.dmg
             build/*.zip
 
-      - name: Check actual desktop with an empty temporary profile
+      - name: Verify signed desktop and check supported architectures
+        id: desktop
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         timeout-minutes: 15
         run: |
@@ -125,9 +126,19 @@ jobs:
           arches=$(lipo -archs "$app/Contents/MacOS/$executable")
           if [[ "$(uname -m)" == x86_64 && " $arches " != *" x86_64 "* ]]; then
             echo "::notice::Official desktop lacks Intel support. Desktop verification required on ARM."
+            echo "Intel 仅验证管理器和官方 CLI。当前官方桌面 DMG 未包含 Intel 架构，桌面共享检查仅在 ARM 上运行。" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           ditto "$app" "$scratch/$(basename "$app")"
+          echo "app=$scratch/$(basename "$app")" >> "$GITHUB_OUTPUT"
+
+      - name: Check actual desktop with an empty temporary profile
+        if: ${{ !cancelled() && steps.desktop.outcome == 'success' && (matrix.arch == 'arm64' || steps.desktop.outputs.app != '') }}
+        timeout-minutes: 8
+        env:
+          DESKTOP_APP: ${{ steps.desktop.outputs.app }}
+        run: |
+          test -d "$DESKTOP_APP"
           export CSM_TEST_MANAGER="$PWD/build/CodexSeesionManager.app/Contents/MacOS/CodexSeesionManager"
           test -x "$CSM_TEST_MANAGER"
-          PYTHONPATH=. python tests/check_mac_desktop.py "$scratch/$(basename "$app")"
+          PYTHONPATH=. python tests/check_mac_desktop.py "$DESKTOP_APP"
