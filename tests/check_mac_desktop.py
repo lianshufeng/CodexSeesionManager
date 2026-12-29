@@ -18,7 +18,9 @@ async def inspect(app, *, cli=None, adapted=False):
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     binary = app / "Contents/MacOS" / info["CFBundleExecutable"]
     version = info["CFBundleShortVersionString"]
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="csm-profile-") as temp:
+    # 官方桌面端会在退出后异步清理插件缓存。清理竞态不应把共享验证结果判为失败。
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="csm-profile-",
+                                     ignore_cleanup_errors=True) as temp:
         env = {"HOME": temp, "CFFIXED_USER_HOME": temp, "CODEX_HOME": f"{temp}/.codex",
                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": temp, "GIT_ALLOW_PROTOCOL": "file"}
         Path(env["CODEX_HOME"]).mkdir(mode=0o700)
